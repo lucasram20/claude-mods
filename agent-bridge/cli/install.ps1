@@ -1,4 +1,4 @@
-﻿# Agent Bridge CLI Installer for Windows (PowerShell)
+# Agent Bridge CLI Installer for Windows (PowerShell)
 # Usage:
 #   irm https://raw.githubusercontent.com/lucasram20/claude-mods/main/agent-bridge/cli/install.ps1 | iex
 # Optional environment variables:

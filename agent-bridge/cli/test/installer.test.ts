@@ -138,6 +138,18 @@ test('built standalone CLI bundle executes --help and --version cleanly with zer
   assert.match(version, /^\d+\.\d+\.\d+/)
 })
 
+test('bootstrap install scripts have no UTF-8 BOM (prevents PowerShell irm|iex hang) and clean line endings', () => {
+  const ps1 = readFileSync(resolve(import.meta.dirname, '..', 'install.ps1'))
+  assert.equal(
+    ps1[0] === 0xef && ps1[1] === 0xbb && ps1[2] === 0xbf,
+    false,
+    'install.ps1 must not start with a UTF-8 BOM (breaks irm | iex in PowerShell 5.1)',
+  )
+  const sh = readFileSync(resolve(import.meta.dirname, '..', 'install.sh'))
+  assert.equal(sh[0] === 0xef && sh[1] === 0xbb && sh[2] === 0xbf, false, 'install.sh must not have a UTF-8 BOM')
+  assert.equal(sh.includes(0x0d), false, 'install.sh must use LF line endings for macOS and Linux')
+})
+
 test('detects installed OpenCode/Pi host(s) and updates only when a newer version is available', async (context) => {
   const { paths } = makeSandbox(context)
 
