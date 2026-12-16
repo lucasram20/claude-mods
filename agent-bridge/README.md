@@ -6,16 +6,33 @@
 
 Brings **Google Antigravity CLI** (`agy acp`, isolated profile) and **Kiro CLI** (`kiro-cli acp --agent-engine=v3 --auth-method=cli`) directly into **OpenCode** and **Pi** as **first-class ACP model providers** (`agy-acp/*` and `kiro-acp/*`) with native CLI TUI dialogs — matching how [T3 Code](https://github.com/pingdotgg/t3code) runs each vendor's ACP runtime. The existing Claude Code MCP plugin lives alongside them in [`server/`](server/README.md).
 
-- **Not subagent tools**: pick `agy-acp/*` or `kiro-acp/*` directly in OpenCode's `/models` or Pi's `/model` picker and chat natively while the unmodified vendor ACP CLI handles execution.
+- **Not subagent tools**: pick `agy-acp/*` or `kiro-acp/*` directly in OpenCode's `/models` or Pi's `/model` picker with per-model effort levels, native thinking/thought blocks, tool outputs, token usage, and account disconnect.
 - **Antigravity (`agy acp`)** runs in its own isolated profile (`~/.agent-bridge/antigravity`, or `$AGENT_BRIDGE_HOME/antigravity`) kept completely apart from your main terminal `agy` login.
 - **Kiro (`kiro-cli acp`)** uses your already-installed `kiro-cli` login via `--auth-method=cli` without reading or exporting tokens.
+
+## Quick Install (Interactive Ink CLI — OpenCode & Pi only)
+
+Install the standalone **Agent Bridge CLI** (excludes `statusline` and `better-diff`):
+
+**Windows (PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/lucasram20/claude-mods/main/agent-bridge/cli/install.ps1 | iex
+```
+
+**macOS & Linux (bash / zsh):**
+```bash
+curl -fsSL https://raw.githubusercontent.com/lucasram20/claude-mods/main/agent-bridge/cli/install.sh | sh
+```
+
+See [`cli/README.md`](cli/README.md) for non-interactive flags (`--install`, `--uninstall`, `--status`) and release archives.
 
 ## Host Guides
 
 | Host | Guide | Highlights |
 | --- | --- | --- |
-| **OpenCode v2** | [`opencode/README.md`](opencode/README.md) | `agy-acp` & `kiro-acp` providers in `/models`, AI SDK V3 ACP streaming, native `@opencode/plugin/tui` dialogs (`/agy-login`, `/kiro-login`, `/agent-bridge`) |
-| **Pi v1.8** | [`pi/README.md`](pi/README.md) | `agy-acp` & `kiro-acp` providers in `/model`, Shift+Tab effort, `/login` OAuth + native Pi TUI dialogs, `session_shutdown` cleanup |
+| **CLI Installer (Ink)** | [`cli/README.md`](cli/README.md) | Cross-platform Windows / macOS / Linux installer & account manager for OpenCode & Pi |
+| **OpenCode v2** | [`opencode/README.md`](opencode/README.md) | `agy-acp` & `kiro-acp` providers in `/models`, per-model variants, native thinking & `providerExecuted` tool blocks, `/agy-login`, `/agy-logout`, `/kiro-login`, `/kiro-logout`, `/agent-bridge` |
+| **Pi v1.8** | [`pi/README.md`](pi/README.md) | `agy-acp` & `kiro-acp` providers in `/model`, exact `thinkingLevelMap` Shift+Tab effort, thinking/tool blocks, `/login`, `/agy-logout`, `/kiro-logout`, `session_shutdown` cleanup |
 | **Claude Code** | [`server/README.md`](server/README.md) | Existing stdio MCP server + `/agy-login` slash command |
 | **Vendor Research** | [`RESEARCH.md`](RESEARCH.md) | Vendor terms and T3 Code ACP protocol findings |
 
@@ -33,6 +50,7 @@ agent-bridge/
 │   └── providers/
 │       ├── antigravity.ts     # T3-aligned isolated `agy acp` provider
 │       └── kiro.ts            # T3-aligned `kiro-cli acp --agent-engine=v3 --auth-method=cli`
+├── cli/                       # TypeScript + Ink interactive installer CLI (Windows/macOS/Linux)
 ├── opencode/                  # OpenCode v2 server provider + native TUI plugin (rpc.ts, tui.ts)
 ├── pi/                        # Installable Pi v1.8 package (providers + stream + native UI)
 ├── server/                    # Existing Claude Code MCP plugin + guide

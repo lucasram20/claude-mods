@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
 import { formatSeconds, readLines, startAcpClient, terminateChild, type AcpClient, type JsonRpcError } from '../acp-client.ts'
 import { antigravityProfileDir } from '../profile.ts'
 import {
@@ -81,11 +82,23 @@ export interface AntigravityProvider {
   status(): Promise<ProviderStatus>
   loginStart(): Promise<{ url: string }>
   loginSubmit(code: string): Promise<{ ok: boolean; error?: string }>
+  logout(): Promise<{ ok: boolean; error?: string }>
   resetLogin(): Promise<void>
   runTurn(request: TurnRequest): Promise<TurnResult>
   listSessions(): SessionSummary[]
   closeSession(sessionId: string): Promise<boolean>
   closeAll(): Promise<void>
+}
+
+/** Token files inside the isolated Antigravity ACP folder (never touches the user's main `agy` keyring/profile). */
+export function antigravityTokenPaths(profileDir: string): string[] {
+  const dir = join(profileDir, APP_DATA_DIR)
+  return [
+    join(dir, 'antigravity-oauth-token'),
+    join(dir, 'acp_token.json'),
+    join(dir, 'oauth_creds.json'),
+    join(dir, 'token.json'),
+  ]
 }
 
 /** CLI arguments isolating Antigravity ACP data from the user's main terminal `agy` profile. */
@@ -130,24 +143,47 @@ function findThinkingOption(configOptions: readonly AcpConfigOption[]): AcpConfi
   )
 }
 
-function extractModels(configOptions: readonly AcpConfigOption[]): {
+interface ModelThinkingInfo {
+  effortLevels?: readonly string[]
+  defaultEffort?: string
+}
+
+function readThinkingInfo(configOptions: readonly AcpConfigOption[]): ModelThinkingInfo {
+  const thinkingOpt = findThinkingOption(configOptions)
+  const effortLevels = flattenSelectOptions(thinkingOpt).map((entry) => entry.value)
+  const defaultEffort = typeof thinkingOpt?.currentValue === 'string' ? thinkingOpt.currentValue : undefined
+  return {
+    ...(effortLevels.length > 0 ? { effortLevels } : {}),
+    ...(defaultEffort ? { defaultEffort } : {}),
+  }
+}
+
+function extractModels(
+  configOptions: readonly AcpConfigOption[],
+  perModelThinking?: ReadonlyMap<string, ModelThinkingInfo>,
+): {
   models: ModelOption[]
   defaultModel?: string
 } {
   const modelOpt = configOptions.find((option) => option.id === 'model' && option.type === 'select')
-  const thinkingOpt = findThinkingOption(configOptions)
-  const effortLevels = flattenSelectOptions(thinkingOpt).map((entry) => entry.value)
-  const defaultEffort = typeof thinkingOpt?.currentValue === 'string' ? thinkingOpt.currentValue : undefined
+  const fallbackThinking = readThinkingInfo(configOptions)
   const defaultModel = typeof modelOpt?.currentValue === 'string' ? modelOpt.currentValue : undefined
 
-  const models: ModelOption[] = flattenSelectOptions(modelOpt).map((entry) => ({
-    id: entry.value,
-    name: entry.name || entry.value,
-    ...(entry.description ? { description: entry.description } : {}),
-    ...(entry.value === defaultModel ? { isDefault: true } : {}),
-    ...(effortLevels.length > 0 ? { effortLevels } : {}),
-    ...(defaultEffort ? { defaultEffort } : {}),
-  }))
+  const models: ModelOption[] = flattenSelectOptions(modelOpt).map((entry) => {
+    const observed = perModelThinking?.has(entry.value)
+      ? perModelThinking.get(entry.value)!
+      : entry.value === defaultModel || !perModelThinking
+        ? fallbackThinking
+        : {}
+    return {
+      id: entry.value,
+      name: entry.name || entry.value,
+      ...(entry.description ? { description: entry.description } : {}),
+      ...(entry.value === defaultModel ? { isDefault: true } : {}),
+      ...(observed.effortLevels && observed.effortLevels.length > 0 ? { effortLevels: observed.effortLevels } : {}),
+      ...(observed.defaultEffort ? { defaultEffort: observed.defaultEffort } : {}),
+    }
+  })
   return { models, ...(defaultModel ? { defaultModel } : {}) }
 }
 
@@ -321,10 +357,36 @@ export function createAntigravityProvider(options: AntigravityProviderOptions = 
         }
         const sessionId = (created.result as { sessionId?: string } | undefined)?.sessionId
         const configOptions = extractConfigOptions(created.result)
-        const { models, defaultModel } = extractModels(configOptions)
+        // Probe each listed model's exact `thought_level` options in the same temporary session
+        // (some Antigravity models support low..xhigh, others low..high, and orchestrators have none).
+        const perModelThinking = new Map<string, ModelThinkingInfo>()
+        const modelOpt = configOptions.find((option) => option.id === 'model' && option.type === 'select')
+        const defaultModelId = typeof modelOpt?.currentValue === 'string' ? modelOpt.currentValue : undefined
+        if (defaultModelId) {
+          perModelThinking.set(defaultModelId, readThinkingInfo(configOptions))
+        }
         if (typeof sessionId === 'string') {
+          for (const entry of flattenSelectOptions(modelOpt)) {
+            if (entry.value === defaultModelId) continue
+            try {
+              const switched = await client.request(
+                'session/set_config_option',
+                { sessionId, configId: 'model', value: entry.value },
+                Math.min(5_000, waits.reply),
+              )
+              if (!switched.error) {
+                const updatedOptions = extractConfigOptions(switched.result)
+                if (updatedOptions.length > 0) {
+                  perModelThinking.set(entry.value, readThinkingInfo(updatedOptions))
+                }
+              }
+            } catch {
+              // Keep best-effort probe if a single model switch fails.
+            }
+          }
           await client.request('session/close', { sessionId }, waits.reply).catch(() => undefined)
         }
+        const { models, defaultModel } = extractModels(configOptions, perModelThinking)
         return {
           provider: 'antigravity',
           installed: true,
@@ -424,6 +486,18 @@ export function createAntigravityProvider(options: AntigravityProviderOptions = 
       return {
         ok: false,
         error: reason ? `agy: ${reason}` : `agy exited with code ${String(outcome)} without saying why.`,
+      }
+    },
+
+    async logout(): Promise<{ ok: boolean; error?: string }> {
+      await Promise.all([resetLogin(), pool.closeAll()])
+      try {
+        for (const tokenPath of antigravityTokenPaths(profileDir)) {
+          rmSync(tokenPath, { force: true })
+        }
+        return { ok: true }
+      } catch (error) {
+        return { ok: false, error: (error as Error).message }
       }
     },
 

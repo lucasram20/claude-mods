@@ -40,7 +40,8 @@ function toOpenCodeModel(providerId: string, option: ModelOption): Model.Info {
   const pid = Provider.ID.make(providerId)
   const mid = Model.ID.make(option.id)
   const base = Model.Info.default(pid, mid)
-  const variants = (option.effortLevels ?? []).map((level) => ({
+  const levels = option.effortLevels ?? []
+  const variants = levels.map((level) => ({
     id: Model.VariantID.make(level),
     settings: { effort: level },
   }))
@@ -50,7 +51,7 @@ function toOpenCodeModel(providerId: string, option: ModelOption): Model.Info {
     capabilities: { tools: true, input: ['text'], output: ['text'] },
     variants,
     cost: [],
-    limit: { context: 200_000, output: 32_000 },
+    limit: { context: option.contextWindow ?? 200_000, output: 32_000 },
   }
 }
 
@@ -341,6 +342,23 @@ export function createOpenCodePlugin(pluginOptions: OpenCodeBridgePluginOptions 
           await bridge.antigravity.resetLogin()
           return { ok: true }
         },
+        agyLogout: async () => {
+          const result = await bridge.antigravity.logout()
+          for (const key of [...boundSessions.keys()]) {
+            if (key.endsWith(':antigravity')) boundSessions.delete(key)
+          }
+          if (!result.ok) return { ok: false, error: result.error ?? 'Could not disconnect Antigravity.' }
+          catalog.antigravity = []
+          lastStatus.antigravity = {
+            provider: 'antigravity',
+            installed: true,
+            signedIn: false,
+            profileDir: bridge.antigravity.profileDir,
+          }
+          await persistCatalog()
+          await ctx.provider.reload()
+          return { ok: true, profileDir: bridge.antigravity.profileDir }
+        },
         kiroLoginStart: async (raw) => {
           const args = (raw ?? {}) as { social?: 'google' | 'github'; license?: 'free' | 'pro' }
           const status = await bridge.kiro.status()
@@ -384,6 +402,23 @@ export function createOpenCodePlugin(pluginOptions: OpenCodeBridgePluginOptions 
         kiroLoginCancel: async () => {
           activeKiroLogin = undefined
           await bridge.kiro.resetLogin()
+          return { ok: true }
+        },
+        kiroLogout: async () => {
+          activeKiroLogin = undefined
+          const result = await bridge.kiro.logout()
+          for (const key of [...boundSessions.keys()]) {
+            if (key.endsWith(':kiro')) boundSessions.delete(key)
+          }
+          if (!result.ok) return { ok: false, error: result.error ?? 'Could not disconnect Kiro.' }
+          catalog.kiro = []
+          lastStatus.kiro = {
+            provider: 'kiro',
+            installed: true,
+            signedIn: false,
+          }
+          await persistCatalog()
+          await ctx.provider.reload()
           return { ok: true }
         },
         setMode: async (raw) => {

@@ -43,12 +43,17 @@ export interface PiModelCost {
   cacheWrite: number
 }
 
+export type PiThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+
+export type PiThinkingLevelMap = Partial<Record<PiThinkingLevel, string | null>>
+
 export interface PiProviderModelConfig {
   id: string
   name: string
   api?: string
   baseUrl?: string
   reasoning: boolean
+  thinkingLevelMap?: PiThinkingLevelMap
   input: ('text' | 'image')[]
   cost: PiModelCost
   contextWindow: number
@@ -134,6 +139,8 @@ export interface PiModelRef {
   id: string
   api: string
   provider: string
+  reasoning?: boolean
+  thinkingLevelMap?: PiThinkingLevelMap
 }
 
 export interface PiProviderConfig {

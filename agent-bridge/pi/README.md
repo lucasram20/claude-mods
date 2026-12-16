@@ -15,6 +15,20 @@ Installable Pi extension package (`pi/package.json`) that registers **Google Ant
 
 ## Install
 
+### Recommended: Interactive Ink CLI Installer
+
+**Windows (PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/lucasram20/claude-mods/main/agent-bridge/cli/install.ps1 | iex
+```
+
+**macOS & Linux:**
+```bash
+curl -fsSL https://raw.githubusercontent.com/lucasram20/claude-mods/main/agent-bridge/cli/install.sh | sh
+```
+
+### Manual Install (from local clone)
+
 Install directly from a clone of this repo:
 
 ```sh
@@ -31,17 +45,19 @@ pi -e ./agent-bridge/pi/index.ts
 
 ### 1. Select models directly in `/model`
 
-- **Kiro (`kiro-acp/*`)**: appears automatically using your already-installed `kiro-cli` login (`kiro-cli whoami`).
-- **Antigravity (`agy-acp/*`)**: run `/agy-login` (or Pi's built-in `/login` → *Google Antigravity CLI (Isolated ACP Profile)*) once, then select any `agy-acp/*` model in `/model`.
-- Pi's **Shift+Tab** reasoning selector maps directly to Antigravity `thought_level` and Kiro `effortLevel`.
+- **Kiro (`kiro-acp/*`)**: appears automatically using your already-installed `kiro-cli` login (`kiro-cli whoami`) with real context windows and exact per-model `thinkingLevelMap` support (e.g., `claude-haiku-5.5`, `claude-sonnet-5.5`, `claude-opus-5.5`, `gpt-5.6-*`, `grok-4.7`, `kimi-k3`).
+- **Antigravity (`agy-acp/*`)**: run `/agy-login` (or Pi's built-in `/login` → *Google Antigravity CLI (Isolated ACP Profile)*) once, then select any `agy-acp/*` model in `/model` with exact per-model `thinkingLevelMap` tiers.
+- Pi's **Shift+Tab** reasoning selector cycles only the real effort tiers each model supports, and thinking chunks, tool activity/outputs, and token usage stream natively into Pi's assistant message.
 
 ### 2. Native Pi TUI Commands
 
 | Command | Description |
 | --- | --- |
 | `/agy-login` | Launches isolated `agy acp --login` silently (`windowsHide`), opens Google sign-in, and opens Pi's native paste input (`ctx.ui.input`) to submit the authorization code and refresh `agy-acp/*` models. |
+| `/agy-logout` | Disconnects the isolated Antigravity ACP profile and unloads `agy-acp/*` models without touching your main terminal `agy` login. |
 | `/kiro-login` | Verifies your installed `kiro-cli` account or runs `kiro-cli login --use-device-flow` with a native Pi confirmation dialog showing the device code. |
-| `/agent-bridge` | Opens Pi's interactive `ctx.ui.select` control panel for status, sign-in, model refresh, permission mode (`supervised`, `auto-edits`, `full-access`, `read-only`), Kiro agent picker, and closing warm ACP sessions. |
+| `/kiro-logout` | Signs out of `kiro-cli` (`kiro-cli logout`) after confirmation and unloads `kiro-acp/*` models. |
+| `/agent-bridge` | Opens Pi's interactive `ctx.ui.select` control panel for status, sign-in & disconnect, model refresh, permission mode (`supervised`, `auto-edits`, `full-access`, `read-only`), Kiro agent picker, and closing warm ACP sessions. |
 
 ## Permissions, Lifecycle & Isolation
 

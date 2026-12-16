@@ -4,6 +4,7 @@ import {
   createSessionPool,
   extractConfigOptions,
   setSessionConfigOption,
+  waitForConfigOptions,
   type ManagedSession,
 } from '../session-runner.ts'
 import {
@@ -32,22 +33,28 @@ const KIRO_AUTOPILOT_CONFIG_ID = 'autopilot'
 const CLAUDE_EFFORT = ['low', 'medium', 'high', 'xhigh', 'max'] as const
 const CLAUDE_46_EFFORT = ['low', 'medium', 'high', 'max'] as const
 const GPT_56_EFFORT = ['none', ...CLAUDE_EFFORT] as const
+const GROK_47_EFFORT = ['low', 'medium', 'high', 'xhigh'] as const
 const KIMI_K3_EFFORT = ['low', 'high', 'max'] as const
 
-/** Known reasoning effort levels per Kiro model ID (copied from T3 Code's `packages/provider-kiro/src/server/status.ts`). */
+/**
+ * Known reasoning effort levels per Kiro model ID (verified against `kiro-cli` 3.10.1 ACP v3
+ * `session/set_config_option` responses, since `--list-models` does not advertise effort tiers).
+ */
 const KNOWN_EFFORT: Readonly<Record<string, { levels: readonly string[]; defaultLevel: string }>> = {
   'claude-fable-5.1': { levels: CLAUDE_EFFORT, defaultLevel: 'high' },
-  'claude-opus-5.5': { levels: CLAUDE_EFFORT, defaultLevel: 'medium' },
+  'claude-opus-5.5': { levels: CLAUDE_EFFORT, defaultLevel: 'high' },
   'claude-opus-5': { levels: CLAUDE_EFFORT, defaultLevel: 'high' },
   'claude-opus-4.8': { levels: CLAUDE_EFFORT, defaultLevel: 'high' },
-  'claude-opus-4.7': { levels: CLAUDE_EFFORT, defaultLevel: 'xhigh' },
+  'claude-opus-4.7': { levels: CLAUDE_EFFORT, defaultLevel: 'high' },
   'claude-opus-4.6': { levels: CLAUDE_46_EFFORT, defaultLevel: 'high' },
   'claude-sonnet-5.5': { levels: CLAUDE_EFFORT, defaultLevel: 'high' },
   'claude-sonnet-5': { levels: CLAUDE_EFFORT, defaultLevel: 'high' },
   'claude-sonnet-4.6': { levels: CLAUDE_46_EFFORT, defaultLevel: 'high' },
+  'claude-haiku-5.5': { levels: CLAUDE_EFFORT, defaultLevel: 'high' },
   'gpt-5.6-sol': { levels: GPT_56_EFFORT, defaultLevel: 'high' },
   'gpt-5.6-terra': { levels: GPT_56_EFFORT, defaultLevel: 'high' },
   'gpt-5.6-luna': { levels: GPT_56_EFFORT, defaultLevel: 'high' },
+  'grok-4.7': { levels: GROK_47_EFFORT, defaultLevel: 'high' },
   'kimi-k3': { levels: KIMI_K3_EFFORT, defaultLevel: 'max' },
 }
 
@@ -84,6 +91,7 @@ export interface KiroProvider {
   readonly id: 'kiro'
   status(): Promise<ProviderStatus>
   loginStart(options?: KiroLoginOptions): Promise<KiroLoginFlow>
+  logout(): Promise<{ ok: boolean; error?: string }>
   resetLogin(): Promise<void>
   runTurn(request: TurnRequest): Promise<TurnResult>
   listSessions(): SessionSummary[]
@@ -182,7 +190,12 @@ export function parseKiroWhoami(
 export function parseKiroModelList(stdout: string): { models: ModelOption[]; defaultModel?: string } {
   let parsed:
     | {
-        models?: { model_id?: string; model_name?: string; description?: string }[]
+        models?: {
+          model_id?: string
+          model_name?: string
+          description?: string
+          context_window_tokens?: number
+        }[]
         default_model?: string
       }
     | undefined
@@ -197,12 +210,17 @@ export function parseKiroModelList(stdout: string): { models: ModelOption[]; def
     if (typeof entry.model_id !== 'string' || !entry.model_id.trim()) continue
     const id = entry.model_id.trim()
     const known = KNOWN_EFFORT[id]
+    const contextWindow =
+      typeof entry.context_window_tokens === 'number' && Number.isFinite(entry.context_window_tokens) && entry.context_window_tokens > 0
+        ? entry.context_window_tokens
+        : undefined
     models.push({
       id,
       name: entry.model_name?.trim() || id,
       ...(entry.description?.trim() ? { description: entry.description.trim() } : {}),
       ...(id === defaultModel ? { isDefault: true } : {}),
       ...(known ? { effortLevels: known.levels, defaultEffort: known.defaultLevel } : {}),
+      ...(contextWindow ? { contextWindow } : {}),
     })
   }
   return { models, ...(defaultModel ? { defaultModel } : {}) }
@@ -316,6 +334,7 @@ export function createKiroProvider(options: KiroProviderOptions = {}): KiroProvi
 
     const modelOption = findOption(session.configOptions, KIRO_MODEL_CONFIG_ID)
     const currentModel = typeof modelOption?.currentValue === 'string' ? modelOption.currentValue : session.model
+    let appliedModel: string | undefined
     if (request.model && request.model !== 'default' && request.model !== currentModel) {
       const listed = flattenSelectOptions(modelOption).map((entry) => entry.value)
       if (listed.length > 0 && !listed.includes(request.model)) {
@@ -323,8 +342,22 @@ export function createKiroProvider(options: KiroProviderOptions = {}): KiroProvi
       }
       await setSessionConfigOption(session, KIRO_MODEL_CONFIG_ID, request.model, waits.reply)
       session.model = request.model
+      appliedModel = request.model
     } else if (!session.model && currentModel) {
       session.model = currentModel
+    }
+
+    // Kiro may advertise `effortLevel` slightly after `session/set_config_option(model)` via `config_option_update`.
+    if (request.effort) {
+      await waitForConfigOptions(
+        session,
+        (opts) => {
+          const opt = findOption(opts, KIRO_EFFORT_CONFIG_ID)
+          const currentM = findOption(opts, KIRO_MODEL_CONFIG_ID)
+          return Boolean(opt) && (!appliedModel || !currentM || currentM.currentValue === appliedModel)
+        },
+        Math.min(2_000, waits.reply),
+      )
     }
 
     const effortOption = findOption(session.configOptions, KIRO_EFFORT_CONFIG_ID)
@@ -548,6 +581,21 @@ export function createKiroProvider(options: KiroProviderOptions = {}): KiroProvi
         ...(foundCode ? { userCode: foundCode } : {}),
         instructions,
         wait,
+      }
+    },
+
+    async logout(): Promise<{ ok: boolean; error?: string }> {
+      await Promise.all([resetLogin(), pool.closeAll()])
+      try {
+        const result = await runCliCollect(program, [...prefix, 'logout'], env, waits.probe)
+        if (result.code === 0) return { ok: true }
+        const detail = `${result.stderr} ${result.stdout}`.trim()
+        return { ok: false, error: detail || `kiro-cli logout exited with code ${String(result.code)}.` }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+          return { ok: false, error: missingError().message }
+        }
+        return { ok: false, error: (error as Error).message }
       }
     },
 

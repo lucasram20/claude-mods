@@ -65,13 +65,21 @@ test('does not call --list-models while signed out, then discovers models and ag
   assert.equal(after.defaultModel, 'auto')
   assert.deepEqual(
     after.models?.map((m) => m.id),
-    ['auto', 'claude-sonnet-5.5', 'claude-opus-5.5'],
+    ['auto', 'claude-sonnet-5.5', 'claude-opus-5.5', 'claude-haiku-5.5'],
   )
+  const haiku = after.models?.find((m) => m.id === 'claude-haiku-5.5')
+  assert.deepEqual(haiku?.effortLevels, ['low', 'medium', 'high', 'xhigh', 'max'])
+  assert.equal(haiku?.contextWindow, 500_000)
   assert.deepEqual(
     after.agents?.map((a) => a.id),
     ['default', 'reviewer'],
   )
   assert.equal(after.defaultAgent, 'default')
+
+  const out = await provider.logout()
+  assert.equal(out.ok, true)
+  const signedOut = await provider.status()
+  assert.equal(signedOut.signedIn, false)
 })
 
 test('launches Kiro ACP v3 matching T3 Code and applies agent -> model -> effort -> autopilot in order', async (context) => {
@@ -94,6 +102,8 @@ test('launches Kiro ACP v3 matching T3 Code and applies agent -> model -> effort
   assert.equal(result.agent, 'reviewer')
   assert.equal(result.model, 'claude-sonnet-5.5')
   assert.equal(result.effort, 'xhigh')
+  assert.equal(result.thoughts, 'Kiro thinking on claude-sonnet-5.5 (xhigh)')
+  assert.equal(result.toolCalls[0]?.output, 'Scanned 3 files')
 
   const entries = readLog()
   const acpSpawn = entries.find((e) => e.event === 'spawn' && Array.isArray(e.args) && e.args.includes('acp'))

@@ -3,7 +3,14 @@ import { dirname, join } from 'node:path'
 import { BRIDGE_VERSION, createAgentBridge, type AgentBridgeOptions } from '../core/bridge.ts'
 import { bridgeHomeDir, openInBrowser } from '../core/profile.ts'
 import { isPermissionMode, type ModelOption, type PermissionMode, type ProviderId, type ProviderStatus } from '../core/types.ts'
-import { createPiPermissionHandler, openPiControlPanel, runPiAntigravityLogin, runPiKiroLogin } from './bridge-ui.ts'
+import {
+  createPiPermissionHandler,
+  openPiControlPanel,
+  runPiAntigravityLogin,
+  runPiAntigravityLogout,
+  runPiKiroLogin,
+  runPiKiroLogout,
+} from './bridge-ui.ts'
 import { extractLatestPiUserPrompt, PiEventWriter } from './stream.ts'
 import type {
   PiExtensionAPI,
@@ -11,6 +18,8 @@ import type {
   PiModelRef,
   PiProviderModelConfig,
   PiSimpleStreamOptions,
+  PiThinkingLevel,
+  PiThinkingLevelMap,
   PiTranscriptContext,
 } from './types.ts'
 
@@ -32,17 +41,88 @@ interface PersistedState {
   kiroAgent?: string
 }
 
+const PI_THINKING_ORDER: readonly PiThinkingLevel[] = [
+  'off',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+]
+
+/** Builds Pi's `thinkingLevelMap` so Shift+Tab cycles ONLY the real effort tiers each ACP model supports. */
+export function buildPiThinkingLevelMap(effortLevels: readonly string[] | undefined): PiThinkingLevelMap | undefined {
+  if (!effortLevels || effortLevels.length === 0) return undefined
+  const set = new Set(effortLevels)
+  const map: PiThinkingLevelMap = {
+    off: set.has('none') ? 'none' : set.has('off') ? 'off' : null,
+    minimal: set.has('minimal') ? 'minimal' : null,
+    low: set.has('low') ? 'low' : null,
+    medium: set.has('medium') ? 'medium' : null,
+    high: set.has('high') ? 'high' : null,
+    xhigh: set.has('xhigh') ? 'xhigh' : null,
+    max: set.has('max') ? 'max' : null,
+  }
+  return Object.values(map).some((value) => typeof value === 'string') ? map : undefined
+}
+
+/** Resolves Pi's requested thinking level against `model.thinkingLevelMap` (clamping to the nearest supported tier). */
+export function resolveEffortForPiModel(
+  model: PiModelRef,
+  reasoning: string | undefined,
+): string | undefined {
+  if (!reasoning) return undefined
+  const map = model.thinkingLevelMap
+  if (!map) return reasoning === 'off' ? undefined : reasoning
+  const key = reasoning as PiThinkingLevel
+  const direct = map[key]
+  if (typeof direct === 'string' && direct) return direct
+  if (reasoning === 'off') return undefined
+  const idx = PI_THINKING_ORDER.indexOf(key)
+  if (idx < 0) return undefined
+  for (let delta = 1; delta < PI_THINKING_ORDER.length; delta += 1) {
+    const lower = PI_THINKING_ORDER[idx - delta]
+    if (lower && lower !== 'off' && typeof map[lower] === 'string' && map[lower]) return map[lower]!
+    const higher = PI_THINKING_ORDER[idx + delta]
+    if (higher && typeof map[higher] === 'string' && map[higher]) return map[higher]!
+  }
+  return undefined
+}
+
 function toPiModel(option: ModelOption, api: string): PiProviderModelConfig {
+  const thinkingLevelMap = buildPiThinkingLevelMap(option.effortLevels)
   return {
     id: option.id,
     name: option.name || option.id,
     api,
-    reasoning: Boolean(option.effortLevels && option.effortLevels.length > 0),
+    reasoning: Boolean(thinkingLevelMap),
+    ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
     input: ['text'],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 200_000,
+    contextWindow: option.contextWindow ?? 200_000,
     maxTokens: 32_000,
   }
+}
+
+function formatPiToolSummary(event: {
+  title: string
+  status?: string
+  input?: Record<string, unknown>
+  output?: string
+  locations?: readonly string[]
+}): string {
+  const status = event.status ? ` (${event.status})` : ''
+  const target = event.locations?.[0] ?? (typeof event.input?.path === 'string' ? event.input.path : undefined)
+  const cmd = typeof event.input?.command === 'string'
+    ? event.input.command
+    : typeof event.input?.CommandLine === 'string'
+      ? event.input.CommandLine
+      : undefined
+  const detail = cmd ? ` — \`${cmd.slice(0, 120)}\`` : target ? ` — ${target}` : ''
+  const output = event.output?.trim()
+  const snippet = output ? `\n${output.slice(0, 1_500)}${output.length > 1_500 ? '\n…' : ''}` : ''
+  return `\n[Tool] ${event.title}${detail}${status}${snippet}\n`
 }
 
 function loadState(file: string): PersistedState {
@@ -130,7 +210,7 @@ export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {
       const sessionKey = `${options?.sessionId ?? 'default'}:${provider}`
       const existingSessionId = boundSessions.get(sessionKey)
       const seenTools = new Set<string>()
-      const effort = options?.reasoning && options.reasoning !== 'off' ? options.reasoning : undefined
+      const effort = resolveEffortForPiModel(model, options?.reasoning)
 
       void target
         .runTurn({
@@ -145,12 +225,16 @@ export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {
           onEvent: (event) => {
             if (event.type === 'thought') {
               writer.thinking(event.text)
+            } else if (event.type === 'plan') {
+              const lines = event.entries.map((entry) => `- [${entry.status}] ${entry.content}`)
+              writer.thinking(`\n[Plan]\n${lines.join('\n')}\n`)
             } else if (event.type === 'tool_call') {
-              const key = `${event.toolCallId}:${event.status ?? ''}`
+              const key = `${event.toolCallId}:${event.status ?? ''}:${event.output?.length ?? 0}`
               if (seenTools.has(key)) return
               seenTools.add(key)
-              const suffix = event.status ? ` (${event.status})` : ''
-              writer.thinking(`\n[ACP tool] ${event.title}${suffix}\n`)
+              writer.thinking(formatPiToolSummary(event))
+            } else if (event.type === 'usage') {
+              writer.setUsage(event.usage)
             } else if (event.type === 'text') {
               writer.text(event.text)
             }
@@ -160,6 +244,7 @@ export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {
         .then(
           (result) => {
             boundSessions.set(sessionKey, result.sessionId)
+            writer.setUsage(result.usage)
             writer.done('stop')
           },
           (error: unknown) => {
@@ -325,6 +410,37 @@ export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {
       })
     }
 
+    const handleAgyLogout = (ctx: PiExtensionContext) => {
+      currentCtx = ctx
+      return runPiAntigravityLogout(bridge.antigravity, ctx, showDirectMessage, () => {
+        for (const key of [...boundSessions.keys()]) {
+          if (key.endsWith(':antigravity')) boundSessions.delete(key)
+        }
+        state.antigravity = []
+        lastStatus.antigravity = {
+          provider: 'antigravity',
+          installed: true,
+          signedIn: false,
+          profileDir: bridge.antigravity.profileDir,
+        }
+        saveState(stateFile, state)
+        registerAntigravityProvider()
+      })
+    }
+
+    const handleKiroLogout = (ctx: PiExtensionContext) => {
+      currentCtx = ctx
+      return runPiKiroLogout(bridge.kiro, ctx, showDirectMessage, () => {
+        for (const key of [...boundSessions.keys()]) {
+          if (key.endsWith(':kiro')) boundSessions.delete(key)
+        }
+        state.kiro = []
+        lastStatus.kiro = { provider: 'kiro', installed: true, signedIn: false }
+        saveState(stateFile, state)
+        registerKiroProvider()
+      })
+    }
+
     const handleControlPanel = (ctx: PiExtensionContext) => {
       currentCtx = ctx
       return openPiControlPanel(ctx, showDirectMessage, {
@@ -343,6 +459,8 @@ export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {
               : kiro.signedIn
                 ? `signed in (${kiro.account ?? 'kiro-cli'}) · ${state.kiro.length} models`
                 : 'signed out',
+            agySignedIn: Boolean(agy?.signedIn),
+            kiroSignedIn: Boolean(kiro?.signedIn),
             permissionMode: state.permissionMode,
             kiroAgent: state.kiroAgent ?? 'default',
             kiroAgents: (kiro?.agents ?? []).map((a) => a.id),
@@ -350,7 +468,9 @@ export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {
           }
         },
         agyLogin: () => handleAgyLogin(ctx),
+        agyLogout: () => handleAgyLogout(ctx),
         kiroLogin: () => handleKiroLogin('', ctx),
+        kiroLogout: () => handleKiroLogout(ctx),
         refresh: async () => {
           await refreshCatalog()
           ctx.ui.notify(
@@ -381,9 +501,19 @@ export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {
       handler: (_args, ctx) => handleAgyLogin(ctx),
     })
 
+    pi.registerCommand('agy-logout', {
+      description: 'Disconnect isolated Google Antigravity ACP account (leaves main agy CLI untouched)',
+      handler: (_args, ctx) => handleAgyLogout(ctx),
+    })
+
     pi.registerCommand('kiro-login', {
       description: 'Check or sign in to Kiro CLI and load kiro-acp models',
       handler: (args, ctx) => handleKiroLogin(args, ctx),
+    })
+
+    pi.registerCommand('kiro-logout', {
+      description: 'Disconnect Kiro CLI account (`kiro-cli logout`) and unload kiro-acp models',
+      handler: (_args, ctx) => handleKiroLogout(ctx),
     })
 
     pi.registerCommand('agent-bridge', {

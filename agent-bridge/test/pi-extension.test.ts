@@ -109,7 +109,15 @@ test('Pi extension registers agy-acp and kiro-acp as first-class model providers
   const { providers, commands } = setupPi(context)
 
   assert.deepEqual([...providers.keys()].sort(), [PI_AGY_PROVIDER, PI_KIRO_PROVIDER])
-  assert.deepEqual([...commands.keys()].sort(), ['agent-bridge', 'agy', 'agy-login', 'kiro', 'kiro-login'])
+  assert.deepEqual([...commands.keys()].sort(), [
+    'agent-bridge',
+    'agy',
+    'agy-login',
+    'agy-logout',
+    'kiro',
+    'kiro-login',
+    'kiro-logout',
+  ])
 })
 
 test('Pi /agy-login and /kiro-login populate /model catalogs and stream turns natively via streamSimple', async (context) => {
@@ -123,13 +131,21 @@ test('Pi /agy-login and /kiro-login populate /model catalogs and stream turns na
     agyProvider.models?.map((m) => m.id),
     ['gemini-4-neon', 'gemini-4-carbon', 'claude-sonnet-5.5'],
   )
+  assert.equal(agyProvider.models?.[0]?.thinkingLevelMap?.xhigh, 'xhigh')
+  assert.equal(agyProvider.models?.[2]?.thinkingLevelMap?.xhigh, null)
+  assert.equal(agyProvider.models?.[2]?.thinkingLevelMap?.medium, 'medium')
 
   await commands.get('kiro-login')!.handler('', ctx)
   const kiroProvider = providers.get(PI_KIRO_PROVIDER)!
   assert.deepEqual(
     kiroProvider.models?.map((m) => m.id),
-    ['auto', 'claude-sonnet-5.5', 'claude-opus-5.5'],
+    ['auto', 'claude-sonnet-5.5', 'claude-opus-5.5', 'claude-haiku-5.5'],
   )
+  const kiroHaiku = kiroProvider.models?.find((m) => m.id === 'claude-haiku-5.5')
+  assert.equal(kiroHaiku?.reasoning, true)
+  assert.equal(kiroHaiku?.thinkingLevelMap?.max, 'max')
+  assert.equal(kiroHaiku?.thinkingLevelMap?.off, null)
+  assert.equal(kiroHaiku?.contextWindow, 500_000)
 
   // Stream an Antigravity turn through Pi's provider streamSimple with Shift+Tab reasoning effort + ctx.ui permission.
   let selectCalls = 0
@@ -150,7 +166,14 @@ test('Pi /agy-login and /kiro-login populate /model catalogs and stream turns na
     .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
     .map((b) => b.text)
     .join('')
+  const agyThinking = agyFinal.content
+    .filter((b): b is { type: 'thinking'; thinking: string } => b.type === 'thinking')
+    .map((b) => b.thinking)
+    .join('')
   assert.match(agyText, /agy\[gemini-4-carbon\/xhigh\/allow_once\]: __ASK_EXEC__/)
+  assert.match(agyThinking, /Thinking on gemini-4-carbon/)
+  assert.match(agyThinking, /README lines: 42/)
+  assert.equal(agyFinal.usage.input, 120)
 
   // Stream a Kiro ACP v3 turn through Pi's provider streamSimple.
   const kiroStream = kiroProvider.streamSimple!(
@@ -164,7 +187,19 @@ test('Pi /agy-login and /kiro-login populate /model catalogs and stream turns na
     .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
     .map((b) => b.text)
     .join('')
+  const kiroThinking = kiroFinal.content
+    .filter((b): b is { type: 'thinking'; thinking: string } => b.type === 'thinking')
+    .map((b) => b.thinking)
+    .join('')
   assert.match(kiroText, /model=claude-sonnet-5\.5,effort=max,autopilot=off/)
+  assert.match(kiroThinking, /Kiro thinking on claude-sonnet-5\.5/)
+  assert.match(kiroThinking, /Scanned 3 files/)
+
+  // Disconnect both providers via /agy-logout and /kiro-logout.
+  await commands.get('agy-logout')!.handler('', ctx)
+  assert.equal(providers.get(PI_AGY_PROVIDER)?.models?.length, 0)
+  await commands.get('kiro-logout')!.handler('', ctx)
+  assert.equal(providers.get(PI_KIRO_PROVIDER)?.models?.length, 0)
 })
 
 test('Pi built-in /login oauth flow works for isolated Antigravity without storing real tokens', async (context) => {

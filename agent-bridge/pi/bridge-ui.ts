@@ -106,8 +106,8 @@ export async function runPiAntigravityLogin(
   ctx.ui.setStatus(STATUS_KEY, 'Antigravity: paste authorization code...')
   try {
     const code = await ctx.ui.input(
-      `Google Antigravity Sign-In (Isolated Profile)\nPaste authorization code or redirect URL from:\n${url}`,
-      'Paste Google authorization code here...',
+      'Google Antigravity Sign-In (Isolated Profile) — paste authorization code',
+      'Paste authorization code here...',
       { signal: ctx.signal, blockedKind: 'question' },
     )
     if (!code || !code.trim()) {
@@ -120,7 +120,7 @@ export async function runPiAntigravityLogin(
     const result = await antigravity.loginSubmit(code)
     if (result.ok) {
       const count = (await onSignedIn?.()) ?? 0
-      const message = `Signed in to Google Antigravity (isolated profile). ${count} models are now in /model under agy-acp.`
+      const message = `Signed in to Google Antigravity (isolated profile). ${count} models are now in /model under agy-acp. You can close the Google browser tab.`
       ctx.ui.notify(message, 'info')
       showMessage(message)
     } else {
@@ -199,17 +199,75 @@ export async function runPiKiroLogin(
   }
 }
 
+export async function runPiAntigravityLogout(
+  antigravity: Pick<AntigravityProvider, 'logout' | 'profileDir'>,
+  ctx: PiExtensionContext,
+  showMessage: (text: string) => void,
+  onSignedOut?: () => void,
+): Promise<void> {
+  if (ctx.hasUI) {
+    const confirmed = await ctx.ui.confirm(
+      'Disconnect Antigravity (Isolated Profile)',
+      `Sign out of the isolated Antigravity profile (${antigravity.profileDir}) and remove agy-acp models?\n\nYour main terminal \`agy\` CLI account will NOT be affected.`,
+      { signal: ctx.signal, blockedKind: 'question' },
+    )
+    if (!confirmed) return
+  }
+  const result = await antigravity.logout()
+  if (result.ok) {
+    onSignedOut?.()
+    const message = 'Disconnected isolated Google Antigravity account and unloaded agy-acp models.'
+    ctx.ui.notify(message, 'info')
+    showMessage(message)
+  } else {
+    const message = `Could not disconnect Antigravity: ${result.error ?? 'unknown error'}`
+    ctx.ui.notify(message, 'error')
+    showMessage(message)
+  }
+}
+
+export async function runPiKiroLogout(
+  kiro: Pick<KiroProvider, 'logout'>,
+  ctx: PiExtensionContext,
+  showMessage: (text: string) => void,
+  onSignedOut?: () => void,
+): Promise<void> {
+  if (ctx.hasUI) {
+    const confirmed = await ctx.ui.confirm(
+      'Disconnect Kiro (kiro-cli)',
+      'Sign out of `kiro-cli` on this machine and remove kiro-acp models?',
+      { signal: ctx.signal, blockedKind: 'question' },
+    )
+    if (!confirmed) return
+  }
+  const result = await kiro.logout()
+  if (result.ok) {
+    onSignedOut?.()
+    const message = 'Disconnected Kiro (`kiro-cli logout`) and unloaded kiro-acp models.'
+    ctx.ui.notify(message, 'info')
+    showMessage(message)
+  } else {
+    const message = `Could not disconnect Kiro: ${result.error ?? 'unknown error'}`
+    ctx.ui.notify(message, 'error')
+    showMessage(message)
+  }
+}
+
 export interface PiControlPanelActions {
   getSummary: () => Promise<{
     agyLine: string
     kiroLine: string
+    agySignedIn: boolean
+    kiroSignedIn: boolean
     permissionMode: PermissionMode
     kiroAgent: string
     kiroAgents: readonly string[]
     activeSessions: number
   }>
   agyLogin: () => Promise<void>
+  agyLogout: () => Promise<void>
   kiroLogin: () => Promise<void>
+  kiroLogout: () => Promise<void>
   refresh: () => Promise<void>
   setMode: (mode: PermissionMode) => Promise<void>
   setKiroAgent: (agent: string) => Promise<void>
@@ -233,42 +291,51 @@ export async function openPiControlPanel(
     return
   }
 
-  const options = [
-    `Antigravity: Sign in (isolated profile) — ${summary.agyLine}`,
-    `Kiro: Check / Sign in (kiro-cli) — ${summary.kiroLine}`,
-    'Refresh agy-acp & kiro-acp models in /model',
-    `Change permission mode (current: ${summary.permissionMode})`,
-    `Select Kiro agent (current: ${summary.kiroAgent})`,
-    `Close warm ACP sessions (${summary.activeSessions} active)`,
+  const items: { label: string; run: () => Promise<void> }[] = [
+    { label: `Antigravity: Sign in (isolated profile) — ${summary.agyLine}`, run: () => actions.agyLogin() },
+    ...(summary.agySignedIn
+      ? [{ label: 'Antigravity: Disconnect isolated account', run: () => actions.agyLogout() }]
+      : []),
+    { label: `Kiro: Check / Sign in (kiro-cli) — ${summary.kiroLine}`, run: () => actions.kiroLogin() },
+    ...(summary.kiroSignedIn
+      ? [{ label: 'Kiro: Disconnect account (kiro-cli logout)', run: () => actions.kiroLogout() }]
+      : []),
+    { label: 'Refresh agy-acp & kiro-acp models in /model', run: () => actions.refresh() },
+    {
+      label: `Change permission mode (current: ${summary.permissionMode})`,
+      run: async () => {
+        const next = await ctx.ui.select('Select ACP Permission Mode', [...PERMISSION_MODES], {
+          signal: ctx.signal,
+          blockedKind: 'question',
+        })
+        if (next && (PERMISSION_MODES as readonly string[]).includes(next)) {
+          await actions.setMode(next as PermissionMode)
+        }
+      },
+    },
+    {
+      label: `Select Kiro agent (current: ${summary.kiroAgent})`,
+      run: async () => {
+        const agents = summary.kiroAgents.length > 0 ? [...summary.kiroAgents] : ['default']
+        const next = await ctx.ui.select('Select Kiro Agent', agents, {
+          signal: ctx.signal,
+          blockedKind: 'question',
+        })
+        if (next) await actions.setKiroAgent(next === 'default' ? '' : next)
+      },
+    },
+    { label: `Close warm ACP sessions (${summary.activeSessions} active)`, run: () => actions.closeSessions() },
   ]
 
-  const picked = await ctx.ui.select('Agent Bridge — Antigravity & Kiro ACP', options, {
-    signal: ctx.signal,
-    blockedKind: 'question',
-  })
+  const picked = await ctx.ui.select(
+    'Agent Bridge — Antigravity & Kiro ACP',
+    items.map((item) => item.label),
+    {
+      signal: ctx.signal,
+      blockedKind: 'question',
+    },
+  )
   if (!picked) return
-
-  if (picked === options[0]) return actions.agyLogin()
-  if (picked === options[1]) return actions.kiroLogin()
-  if (picked === options[2]) return actions.refresh()
-  if (picked === options[3]) {
-    const next = await ctx.ui.select('Select ACP Permission Mode', [...PERMISSION_MODES], {
-      signal: ctx.signal,
-      blockedKind: 'question',
-    })
-    if (next && (PERMISSION_MODES as readonly string[]).includes(next)) {
-      await actions.setMode(next as PermissionMode)
-    }
-    return
-  }
-  if (picked === options[4]) {
-    const agents = summary.kiroAgents.length > 0 ? [...summary.kiroAgents] : ['default']
-    const next = await ctx.ui.select('Select Kiro Agent', agents, {
-      signal: ctx.signal,
-      blockedKind: 'question',
-    })
-    if (next) await actions.setKiroAgent(next === 'default' ? '' : next)
-    return
-  }
-  if (picked === options[5]) return actions.closeSessions()
+  const match = items.find((item) => item.label === picked)
+  if (match) await match.run()
 }

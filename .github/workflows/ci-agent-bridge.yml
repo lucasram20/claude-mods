@@ -45,6 +45,14 @@ jobs:
         working-directory: agent-bridge
         run: npm test
 
+      - name: Install Ink CLI installer dependencies
+        working-directory: agent-bridge/cli
+        run: npm ci
+
+      - name: Typecheck, bundle and test Ink CLI installer
+        working-directory: agent-bridge/cli
+        run: npm run check
+
       - name: Validate OpenCode and Pi package manifests
         working-directory: agent-bridge
         run: |

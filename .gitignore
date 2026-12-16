@@ -9,6 +9,7 @@ node_modules/
 # Build output, caches, coverage
 dist/
 build/
+release/
 coverage/
 *.tsbuildinfo
 .cache/

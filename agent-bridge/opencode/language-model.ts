@@ -6,7 +6,7 @@ import type {
   LanguageModelV3StreamResult,
   LanguageModelV3Usage,
 } from '@ai-sdk/provider'
-import type { PermissionDecision, PermissionMode, PermissionPrompt, ProviderId, TurnEvent, TurnResult } from '../core/types.ts'
+import type { PermissionDecision, PermissionMode, PermissionPrompt, ProviderId, TurnEvent, TurnResult, TurnUsage } from '../core/types.ts'
 
 export const HEADER_SESSION_ID = 'x-agent-bridge-session-id'
 export const HEADER_REQUEST_KIND = 'x-agent-bridge-kind'
@@ -34,6 +34,63 @@ export interface AcpLanguageModelOptions {
 const EMPTY_USAGE: LanguageModelV3Usage = {
   inputTokens: { total: undefined, noCache: undefined, cacheRead: undefined, cacheWrite: undefined },
   outputTokens: { total: undefined, text: undefined, reasoning: undefined },
+}
+
+/** OpenCode tool names with specialized TUI schemas we avoid colliding with for generic ACP tools. */
+const RESERVED_OPENCODE_TOOLS = new Set([
+  'shell',
+  'bash',
+  'glob',
+  'read',
+  'grep',
+  'webfetch',
+  'websearch',
+  'write',
+  'edit',
+  'subagent',
+  'task',
+  'execute',
+  'patch',
+  'apply_patch',
+  'todowrite',
+  'question',
+  'skill',
+])
+
+function toOpenCodeToolName(title: string, kind: string | undefined): string {
+  const cleaned = title.replace(/\s+/g, ' ').trim().slice(0, 64)
+  const base = cleaned || (kind ? `acp:${kind}` : 'acp:tool')
+  return RESERVED_OPENCODE_TOOLS.has(base.toLowerCase()) ? `acp:${base}` : base
+}
+
+function toOpenCodeUsage(usage: TurnUsage | undefined): LanguageModelV3Usage {
+  if (!usage) return EMPTY_USAGE
+  const inputTotal = usage.inputTokens
+  const cacheRead = usage.cachedReadTokens
+  const cacheWrite = usage.cachedWriteTokens
+  const noCache =
+    inputTotal !== undefined
+      ? Math.max(0, inputTotal - (cacheRead ?? 0) - (cacheWrite ?? 0))
+      : undefined
+  const outputTotal = usage.outputTokens
+  const reasoning = usage.thoughtTokens
+  const text =
+    outputTotal !== undefined && reasoning !== undefined
+      ? Math.max(0, outputTotal - reasoning)
+      : outputTotal
+  return {
+    inputTokens: {
+      total: inputTotal,
+      noCache,
+      cacheRead,
+      cacheWrite,
+    },
+    outputTokens: {
+      total: outputTotal,
+      text,
+      reasoning,
+    },
+  }
 }
 
 /**
@@ -135,7 +192,25 @@ export function createAcpLanguageModel(config: AcpLanguageModelOptions): Languag
             return id
           }
 
-          const seenTools = new Set<string>()
+          const activeTools = new Map<
+            string,
+            { toolName: string; settled: boolean; lastOutput?: string; isError?: boolean }
+          >()
+
+          const settleTool = (toolCallId: string, output: string | undefined, isError: boolean) => {
+            const state = activeTools.get(toolCallId)
+            if (!state || state.settled) return
+            state.settled = true
+            const text = output?.trim() || (isError ? 'Tool call failed' : 'Completed')
+            controller.enqueue({
+              type: 'tool-result',
+              toolCallId,
+              toolName: state.toolName,
+              // OpenCode's `ToolResultValue.make` preserves `{ type: 'text', value }` verbatim for unquoted multiline output.
+              result: isError ? text : { type: 'text', value: text },
+              ...(isError ? { isError: true } : {}),
+            })
+          }
 
           const emit = (event: TurnEvent) => {
             if (cancelled) return
@@ -144,13 +219,39 @@ export function createAcpLanguageModel(config: AcpLanguageModelOptions): Languag
               controller.enqueue({ type: 'reasoning-delta', id, delta: event.text })
               return
             }
-            if (event.type === 'tool_call') {
-              const key = `${event.toolCallId}:${event.status ?? ''}`
-              if (seenTools.has(key)) return
-              seenTools.add(key)
+            if (event.type === 'plan') {
               const id = ensureBlock('reasoning')
-              const suffix = event.status ? ` (${event.status})` : ''
-              controller.enqueue({ type: 'reasoning-delta', id, delta: `\n[ACP tool] ${event.title}${suffix}\n` })
+              const lines = event.entries.map((entry) => `- [${entry.status}] ${entry.content}`)
+              controller.enqueue({ type: 'reasoning-delta', id, delta: `\n**Plan**\n${lines.join('\n')}\n` })
+              return
+            }
+            if (event.type === 'tool_call') {
+              let state = activeTools.get(event.toolCallId)
+              if (!state) {
+                closeBlock()
+                const toolName = toOpenCodeToolName(event.title, event.kind)
+                const inputObj: Record<string, unknown> =
+                  event.input ??
+                  (event.locations && event.locations.length > 0
+                    ? event.locations.length === 1
+                      ? { path: event.locations[0] }
+                      : { paths: [...event.locations] }
+                    : {})
+                state = { toolName, settled: false }
+                activeTools.set(event.toolCallId, state)
+                controller.enqueue({
+                  type: 'tool-call',
+                  toolCallId: event.toolCallId,
+                  toolName,
+                  input: JSON.stringify(inputObj),
+                  providerExecuted: true,
+                })
+              }
+              if (event.output) state.lastOutput = event.output
+              if (event.isError) state.isError = true
+              if (event.status === 'completed' || event.status === 'failed') {
+                settleTool(event.toolCallId, state.lastOutput, Boolean(state.isError || event.status === 'failed'))
+              }
               return
             }
             if (event.type === 'text') {
@@ -174,13 +275,18 @@ export function createAcpLanguageModel(config: AcpLanguageModelOptions): Languag
               (result) => {
                 if (cancelled) return
                 closeBlock()
+                for (const [toolCallId, state] of activeTools) {
+                  if (!state.settled) {
+                    settleTool(toolCallId, state.lastOutput, Boolean(state.isError))
+                  }
+                }
                 controller.enqueue({
                   type: 'finish',
                   finishReason: {
                     unified: result.stopReason === 'cancelled' ? 'other' : 'stop',
                     raw: result.stopReason,
                   },
-                  usage: EMPTY_USAGE,
+                  usage: toOpenCodeUsage(result.usage),
                 })
                 controller.close()
               },

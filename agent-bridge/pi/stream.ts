@@ -1,3 +1,4 @@
+import type { TurnUsage } from '../core/types.ts'
 import type {
   PiAssistantMessage,
   PiAssistantMessageEvent,
@@ -125,6 +126,23 @@ export class PiEventWriter {
     if (block?.type === 'text') {
       block.text += delta
       this.stream.push({ type: 'text_delta', contentIndex: index, delta, partial: this.message })
+    }
+  }
+
+  setUsage(usage: TurnUsage | undefined): void {
+    if (!usage) return
+    const input = usage.inputTokens ?? this.message.usage.input
+    const output = usage.outputTokens ?? this.message.usage.output
+    const cacheRead = usage.cachedReadTokens ?? this.message.usage.cacheRead
+    const cacheWrite = usage.cachedWriteTokens ?? this.message.usage.cacheWrite
+    const totalTokens = usage.totalTokens ?? input + output + cacheRead + cacheWrite
+    this.message.usage = {
+      ...this.message.usage,
+      input,
+      output,
+      cacheRead,
+      cacheWrite,
+      totalTokens,
     }
   }
 

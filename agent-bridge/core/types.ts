@@ -16,6 +16,21 @@ export interface ModelOption {
   isDefault?: boolean
   effortLevels?: readonly string[]
   defaultEffort?: string
+  contextWindow?: number
+}
+
+export interface TurnUsage {
+  inputTokens?: number
+  outputTokens?: number
+  cachedReadTokens?: number
+  cachedWriteTokens?: number
+  thoughtTokens?: number
+  totalTokens?: number
+}
+
+export interface PlanEntry {
+  content: string
+  status: string
 }
 
 export interface AgentOption {
@@ -68,7 +83,19 @@ export type PermissionDecision =
 export type TurnEvent =
   | { type: 'text'; text: string }
   | { type: 'thought'; text: string }
-  | { type: 'tool_call'; toolCallId: string; title: string; kind?: string; status?: string }
+  | {
+      type: 'tool_call'
+      toolCallId: string
+      title: string
+      kind?: string
+      status?: string
+      input?: Record<string, unknown>
+      output?: string
+      locations?: readonly string[]
+      isError?: boolean
+    }
+  | { type: 'plan'; entries: readonly PlanEntry[] }
+  | { type: 'usage'; usage: TurnUsage }
   | { type: 'status'; message: string }
 
 export interface TurnRequest {
@@ -89,6 +116,10 @@ export interface RecordedToolCall {
   title: string
   kind?: string
   status?: string
+  input?: Record<string, unknown>
+  output?: string
+  locations?: readonly string[]
+  isError?: boolean
 }
 
 export interface TurnResult {
@@ -102,6 +133,7 @@ export interface TurnResult {
   effort?: string
   permissionMode: PermissionMode
   toolCalls: readonly RecordedToolCall[]
+  usage?: TurnUsage
 }
 
 export interface SessionSummary {

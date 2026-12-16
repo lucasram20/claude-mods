@@ -83,6 +83,13 @@ test('isolates agy CLI profile and env matching T3 Code, and discovers models wh
     ['gemini-4-neon', 'gemini-4-carbon', 'claude-sonnet-5.5'],
   )
   assert.deepEqual(after.models?.[0]?.effortLevels, ['low', 'high', 'xhigh'])
+  assert.deepEqual(after.models?.[2]?.effortLevels, ['low', 'medium', 'high'])
+
+  // Disconnecting removes ONLY the isolated token and transitions status back to signed out.
+  const loggedOut = await provider.logout()
+  assert.equal(loggedOut.ok, true)
+  const afterLogout = await provider.status()
+  assert.equal(afterLogout.signedIn, false)
 })
 
 test('runs multi-turn ACP tasks on a warm session with model/effort switching and streaming events', async (context) => {
@@ -104,6 +111,10 @@ test('runs multi-turn ACP tasks on a warm session with model/effort switching an
   assert.equal(first.text, 'agy[gemini-4-carbon/xhigh/no-perm]: Explain the repo')
   assert.equal(first.thoughts, 'Thinking on gemini-4-carbon')
   assert.equal(first.toolCalls.length, 1)
+  assert.equal(first.toolCalls[0]?.output, 'README lines: 42')
+  assert.deepEqual(first.toolCalls[0]?.input, { path: 'README.md' })
+  assert.equal(first.usage?.inputTokens, 120)
+  assert.equal(first.usage?.thoughtTokens, 15)
   assert.ok(events.some((e) => e.type === 'tool_call' && e.title === 'Inspect workspace'))
   assert.equal(provider.listSessions().length, 1)
 

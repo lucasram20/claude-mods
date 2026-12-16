@@ -87,13 +87,10 @@ export function createOpenCodeTuiPlugin(): Plugin.Definition {
         const code = await context.ui.dialog.prompt({
           title: 'Google Antigravity Sign-In (Isolated Profile)',
           description: [
-            `Isolated profile: ${started.profileDir ?? '~/.agent-bridge/antigravity'}`,
-            'Your browser should have opened Google sign-in. If not, open:',
-            started.url ?? '',
-            '',
-            'Paste the authorization code (or full redirect URL) below and press Enter:',
+            'Google sign-in opened in your browser (separate from your main agy CLI login).',
+            'Paste the authorization code below and press Enter:',
           ].join('\n'),
-          placeholder: 'Paste Google authorization code here...',
+          placeholder: 'Paste authorization code here...',
         })
 
         if (!code || !code.trim()) {
@@ -116,7 +113,7 @@ export function createOpenCodeTuiPlugin(): Plugin.Definition {
         if (finished.ok) {
           context.ui.toast.show({
             title: 'Antigravity Ready',
-            message: `Signed in! ${finished.modelsCount ?? 0} models added to /models (provider: agy-acp).`,
+            message: `Signed in! ${finished.modelsCount ?? 0} models added to /models (provider: agy-acp). You can close the Google browser tab.`,
             variant: 'success',
           })
         } else {
@@ -203,6 +200,52 @@ export function createOpenCodeTuiPlugin(): Plugin.Definition {
         }
       }
 
+      const runAgyLogout = async () => {
+        const confirmed = await context.ui.dialog.confirm({
+          title: 'Disconnect Antigravity (Isolated Profile)',
+          message:
+            'Remove the isolated Antigravity ACP login and unload agy-acp models?\n\nYour main terminal `agy` CLI account will NOT be affected.',
+          label: { confirm: 'Disconnect', cancel: 'Cancel' },
+        })
+        if (!confirmed) return
+        const result = (await rpc().agyLogout({}, loc())) as SimpleResult
+        if (result.ok) {
+          context.ui.toast.show({
+            title: 'Antigravity Disconnected',
+            message: 'Isolated Antigravity ACP account signed out and agy-acp models removed.',
+            variant: 'info',
+          })
+        } else {
+          await context.ui.dialog.alert({
+            title: 'Antigravity Disconnect Failed',
+            message: result.error ?? 'Could not disconnect isolated Antigravity profile.',
+          })
+        }
+      }
+
+      const runKiroLogout = async () => {
+        const confirmed = await context.ui.dialog.confirm({
+          title: 'Disconnect Kiro (kiro-cli)',
+          message:
+            'Sign out of `kiro-cli` on this machine and unload kiro-acp models?\n\nBecause Kiro ACP uses your installed `kiro-cli` account, this runs `kiro-cli logout`.',
+          label: { confirm: 'Disconnect', cancel: 'Cancel' },
+        })
+        if (!confirmed) return
+        const result = (await rpc().kiroLogout({}, loc())) as SimpleResult
+        if (result.ok) {
+          context.ui.toast.show({
+            title: 'Kiro Disconnected',
+            message: 'Signed out of kiro-cli and removed kiro-acp models.',
+            variant: 'info',
+          })
+        } else {
+          await context.ui.dialog.alert({
+            title: 'Kiro Disconnect Failed',
+            message: result.error ?? 'Could not run `kiro-cli logout`.',
+          })
+        }
+      }
+
       const openControlPanel = async () => {
         let status: StatusResponse
         try {
@@ -237,11 +280,29 @@ export function createOpenCodeTuiPlugin(): Plugin.Definition {
               description: agySummary,
               footer: status.antigravity.profileDir,
             },
+            ...(status.antigravity.signedIn
+              ? [
+                  {
+                    title: 'Antigravity: Disconnect isolated account',
+                    value: 'agy-logout',
+                    description: 'Sign out of ~/.agent-bridge/antigravity without affecting main agy CLI',
+                  },
+                ]
+              : []),
             {
               title: 'Kiro: Check / Sign in (kiro-cli)',
               value: 'kiro-login',
               description: kiroSummary,
             },
+            ...(status.kiro.signedIn
+              ? [
+                  {
+                    title: 'Kiro: Disconnect account (kiro-cli logout)',
+                    value: 'kiro-logout',
+                    description: 'Sign out of installed kiro-cli and unload kiro-acp models',
+                  },
+                ]
+              : []),
             {
               title: 'Refresh models in /models',
               value: 'refresh',
@@ -269,7 +330,9 @@ export function createOpenCodeTuiPlugin(): Plugin.Definition {
 
         if (!choice) return
         if (choice === 'agy-login') return runAgyLogin()
+        if (choice === 'agy-logout') return runAgyLogout()
         if (choice === 'kiro-login') return runKiroLogin()
+        if (choice === 'kiro-logout') return runKiroLogout()
         if (choice === 'refresh') {
           const updated = (await rpc().refresh({}, loc())) as StatusResponse
           context.ui.toast.show({
@@ -343,6 +406,15 @@ export function createOpenCodeTuiPlugin(): Plugin.Definition {
             run: () => void runAgyLogin(),
           },
           {
+            id: 'agent-bridge.agy-logout',
+            title: 'Antigravity: Disconnect (isolated ACP)',
+            description: 'Disconnect isolated Antigravity ACP account without affecting your main agy CLI login',
+            group: 'Agent Bridge',
+            palette: true,
+            slash: { name: 'agy-logout' },
+            run: () => void runAgyLogout(),
+          },
+          {
             id: 'agent-bridge.kiro-login',
             title: 'Kiro: Sign in / Check CLI account',
             description: 'Verify or sign in to Kiro CLI and load kiro-acp models',
@@ -350,6 +422,15 @@ export function createOpenCodeTuiPlugin(): Plugin.Definition {
             palette: true,
             slash: { name: 'kiro-login' },
             run: () => void runKiroLogin(),
+          },
+          {
+            id: 'agent-bridge.kiro-logout',
+            title: 'Kiro: Disconnect CLI account',
+            description: 'Sign out of kiro-cli and unload kiro-acp models',
+            group: 'Agent Bridge',
+            palette: true,
+            slash: { name: 'kiro-logout' },
+            run: () => void runKiroLogout(),
           },
           {
             id: 'agent-bridge.menu',

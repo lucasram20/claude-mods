@@ -36,6 +36,10 @@ export const AgentBridgeRpc = Rpc.define({
       input: emptyObj,
       output: openObj,
     },
+    agyLogout: {
+      input: emptyObj,
+      output: openObj,
+    },
     kiroLoginStart: {
       input: {
         type: 'object',
@@ -52,6 +56,10 @@ export const AgentBridgeRpc = Rpc.define({
       output: openObj,
     },
     kiroLoginCancel: {
+      input: emptyObj,
+      output: openObj,
+    },
+    kiroLogout: {
       input: emptyObj,
       output: openObj,
     },

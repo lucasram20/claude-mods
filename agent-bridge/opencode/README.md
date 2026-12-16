@@ -15,6 +15,20 @@ OpenCode v2 server + native CLI TUI plugin (`opencode/index.ts` + `opencode/tui.
 
 ## Install
 
+### Recommended: Interactive Ink CLI Installer
+
+**Windows (PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/lucasram20/claude-mods/main/agent-bridge/cli/install.ps1 | iex
+```
+
+**macOS & Linux:**
+```bash
+curl -fsSL https://raw.githubusercontent.com/lucasram20/claude-mods/main/agent-bridge/cli/install.sh | sh
+```
+
+### Manual Install (from local clone)
+
 Add the local `opencode` plugin **directory** to `"plugins"` in your global or project `opencode.json`:
 
 ```json
@@ -35,17 +49,19 @@ opencode reload
 
 ### 1. Select models directly in `/models`
 
-- **Kiro (`kiro-acp/*`)**: appears automatically using your already-installed `kiro-cli` login (`kiro-cli whoami`).
-- **Antigravity (`agy-acp/*`)**: run `/agy-login` once to sign in to the isolated profile (`~/.agent-bridge/antigravity`), then select any `agy-acp/*` model in `/models`.
-- Model reasoning variants (OpenCode's variant picker) map directly to Antigravity `thought_level` and Kiro `effortLevel`.
+- **Kiro (`kiro-acp/*`)**: appears automatically using your already-installed `kiro-cli` login (`kiro-cli whoami`), including real context windows and per-model effort variants (e.g., `claude-haiku-5.5`, `claude-sonnet-5.5`, `claude-opus-5.5`, `gpt-5.6-*`, `grok-4.7`, `kimi-k3`).
+- **Antigravity (`agy-acp/*`)**: run `/agy-login` once to sign in to the isolated profile (`~/.agent-bridge/antigravity`), then select any `agy-acp/*` model in `/models` with exact per-model `thought_level` variants.
+- Thinking/thought chunks stream as native OpenCode reasoning blocks, ACP tool calls & outputs render as native provider-executed tool cards, and token usage populates OpenCode's turn usage.
 
 ### 2. Native OpenCode CLI TUI Commands (Slash Menu & Command Palette)
 
 | Command | Description |
 | --- | --- |
 | `/agy-login` | Launches isolated `agy acp --login` silently (`windowsHide`), opens Google OAuth in your browser, and opens OpenCode's native paste dialog (`dialog.prompt`) so you can paste the authorization code and immediately load `agy-acp/*` models. |
+| `/agy-logout` | Disconnects the isolated Antigravity ACP profile and unloads `agy-acp/*` models without touching your main terminal `agy` login. |
 | `/kiro-login` | Verifies your installed `kiro-cli` account or runs `kiro-cli login --use-device-flow` with a native OpenCode dialog showing the device code. |
-| `/agent-bridge` | Opens an interactive OpenCode `dialog.select` control panel showing status, sign-in actions, model refresh, permission mode selector (`supervised`, `auto-edits`, `full-access`, `read-only`), Kiro agent picker, and session cleanup. |
+| `/kiro-logout` | Signs out of `kiro-cli` (`kiro-cli logout`) after confirmation and unloads `kiro-acp/*` models. |
+| `/agent-bridge` | Opens an interactive OpenCode `dialog.select` control panel showing status, sign-in & disconnect actions, model refresh, permission mode selector (`supervised`, `auto-edits`, `full-access`, `read-only`), Kiro agent picker, and session cleanup. |
 
 ## Permissions & Isolation
 

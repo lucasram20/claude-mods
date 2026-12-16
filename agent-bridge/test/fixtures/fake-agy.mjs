@@ -64,31 +64,50 @@ const askClient = (method, params) =>
     send({ jsonrpc: '2.0', id, method, params })
   })
 
-const buildConfigOptions = () => [
-  {
-    id: 'model',
-    name: 'Model',
-    type: 'select',
-    currentValue: currentModel,
-    options: [
-      { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
-      { value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
-      { value: 'claude-sonnet-5.5', name: 'Claude Sonnet 5.5' },
-    ],
-  },
-  {
-    id: 'thought_level',
-    name: 'Thinking',
-    category: 'thought_level',
-    type: 'select',
-    currentValue: currentThought,
-    options: [
-      { value: 'low', name: 'Low' },
-      { value: 'high', name: 'High' },
-      { value: 'xhigh', name: 'Extra High' },
-    ],
-  },
-]
+const buildConfigOptions = () => {
+  const list = [
+    {
+      id: 'model',
+      name: 'Model',
+      type: 'select',
+      currentValue: currentModel,
+      options: [
+        { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+        { value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
+        { value: 'claude-sonnet-5.5', name: 'Claude Sonnet 5.5' },
+      ],
+    },
+  ]
+  // Mirror real agy 1.5: per-model thinking tiers vary across models.
+  if (currentModel === 'claude-sonnet-5.5') {
+    list.push({
+      id: 'thought_level',
+      name: 'Thinking',
+      category: 'thought_level',
+      type: 'select',
+      currentValue: currentThought === 'xhigh' ? 'high' : currentThought,
+      options: [
+        { value: 'low', name: 'Low' },
+        { value: 'medium', name: 'Medium' },
+        { value: 'high', name: 'High' },
+      ],
+    })
+  } else {
+    list.push({
+      id: 'thought_level',
+      name: 'Thinking',
+      category: 'thought_level',
+      type: 'select',
+      currentValue: currentThought,
+      options: [
+        { value: 'low', name: 'Low' },
+        { value: 'high', name: 'High' },
+        { value: 'xhigh', name: 'Extra High' },
+      ],
+    })
+  }
+  return list
+}
 
 const handlePrompt = async (request) => {
   const sessionId = request.params?.sessionId ?? 'fake-session'
@@ -189,7 +208,26 @@ const handlePrompt = async (request) => {
 
   sendNotification('session/update', {
     sessionId,
-    update: { sessionUpdate: 'tool_call', toolCallId: 'tc-1', title: 'Inspect workspace', kind: 'read', status: 'completed' },
+    update: {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-1',
+      title: 'Inspect workspace',
+      kind: 'read',
+      status: 'in_progress',
+      rawInput: { path: 'README.md' },
+      locations: [{ path: 'README.md' }],
+    },
+  })
+  sendNotification('session/update', {
+    sessionId,
+    update: {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc-1',
+      title: 'Inspect workspace',
+      kind: 'read',
+      status: 'completed',
+      content: [{ type: 'content', content: { type: 'text', text: 'README lines: 42' } }],
+    },
   })
   sendNotification('session/update', {
     sessionId,
@@ -201,7 +239,14 @@ const handlePrompt = async (request) => {
       },
     },
   })
-  send({ jsonrpc: '2.0', id: request.id, result: { stopReason: 'end_turn' } })
+  send({
+    jsonrpc: '2.0',
+    id: request.id,
+    result: {
+      stopReason: 'end_turn',
+      usage: { inputTokens: 120, outputTokens: 45, thoughtTokens: 15, totalTokens: 165 },
+    },
+  })
 }
 
 createInterface({ input: process.stdin }).on('line', (line) => {

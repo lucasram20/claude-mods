@@ -1,0 +1,202 @@
+name: Release / agent-bridge CLI
+
+# Builds and publishes the cross-platform Ink installer CLI for Agent Bridge
+# (Google Antigravity & Kiro ACP for OpenCode and Pi — excludes statusline and better-diff).
+# Uses `agent-bridge-v*` tags so it stays completely independent from `statusline/` semantic-release `v*` tags.
+on:
+  push:
+    tags:
+      - 'agent-bridge-v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to create/update (e.g. agent-bridge-v0.1.0)'
+        required: true
+        default: 'agent-bridge-v0.1.0'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-agent-bridge-cli
+  cancel-in-progress: false
+
+jobs:
+  test-bridge:
+    name: Verify agent-bridge (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Check agent-bridge core, OpenCode & Pi
+        working-directory: agent-bridge
+        run: |
+          npm ci
+          npm run check
+
+  package:
+    name: Package CLI (${{ matrix.label }})
+    needs: test-bridge
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows
+            os: windows-latest
+            targets: 'windows:x64'
+          - label: macOS
+            os: macos-latest
+            targets: 'darwin:arm64 darwin:x64'
+          - label: Linux
+            os: ubuntu-latest
+            targets: 'linux:x64 linux:arm64'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install Ink CLI dependencies
+        working-directory: agent-bridge/cli
+        run: npm ci
+
+      - name: Typecheck, bundle and test Ink CLI
+        working-directory: agent-bridge/cli
+        run: npm run check
+
+      - name: Package platform archive(s)
+        working-directory: agent-bridge/cli
+        run: |
+          for spec in ${{ matrix.targets }}; do
+            platform="${spec%%:*}"
+            arch="${spec##*:}"
+            node scripts/package-release.mjs "$platform" "$arch"
+          done
+
+      - name: Smoke-test packaged CLI binary on ${{ matrix.label }}
+        working-directory: agent-bridge/cli
+        run: |
+          if [ "${{ matrix.label }}" = "Windows" ]; then
+            powershell.exe -NoProfile -NonInteractive -Command "
+              \$tmp = Join-Path \$env:TEMP 'ab-smoke'
+              if (Test-Path \$tmp) { Remove-Item \$tmp -Recurse -Force }
+              Expand-Archive -Path 'release\\agent-bridge-cli-windows-x64.zip' -DestinationPath \$tmp -Force
+              & (Join-Path \$tmp 'bin\\agent-bridge.cmd') --version
+              & (Join-Path \$tmp 'bin\\agent-bridge.cmd') --help | Out-Null
+            "
+          elif [ "${{ matrix.label }}" = "macOS" ]; then
+            arch_now="$(uname -m)"
+            asset="agent-bridge-cli-darwin-arm64.tar.gz"
+            if [ "$arch_now" = "x86_64" ]; then asset="agent-bridge-cli-darwin-x64.tar.gz"; fi
+            mkdir -p /tmp/ab-smoke
+            tar -xzf "release/${asset}" -C /tmp/ab-smoke
+            /tmp/ab-smoke/bin/agent-bridge --version
+            /tmp/ab-smoke/bin/agent-bridge --help >/dev/null
+          else
+            mkdir -p /tmp/ab-smoke
+            tar -xzf release/agent-bridge-cli-linux-x64.tar.gz -C /tmp/ab-smoke
+            /tmp/ab-smoke/bin/agent-bridge --version
+            /tmp/ab-smoke/bin/agent-bridge --help >/dev/null
+          fi
+
+      - name: Upload packaged archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-bridge-cli-${{ matrix.label }}
+          path: |
+            agent-bridge/cli/release/*.zip
+            agent-bridge/cli/release/*.tar.gz
+
+  publish:
+    name: Publish GitHub Release
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download packaged archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-assets
+          merge-multiple: true
+
+      - name: Prepare release assets & SHA256SUMS
+        run: |
+          cp agent-bridge/cli/install.ps1 dist-assets/install.ps1
+          cp agent-bridge/cli/install.sh dist-assets/install.sh
+          (
+            cd dist-assets
+            sha256sum agent-bridge-cli-*.zip agent-bridge-cli-*.tar.gz install.ps1 install.sh > SHA256SUMS.txt
+          )
+          ls -la dist-assets
+          cat dist-assets/SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          VERSION="${TAG#agent-bridge-v}"
+          cat > release-notes.md <<EOF
+          ## Agent Bridge CLI v${VERSION}
+
+          Interactive **TypeScript + Ink** installer CLI for **Google Antigravity (isolated ACP)** and **Kiro (ACP v3)** native model providers in **OpenCode** and **Pi**.
+
+          > **Scope:** Installs **only** Agent Bridge (\`agy-acp\` and \`kiro-acp\`) for OpenCode and Pi. \`statusline\` and \`better-diff\` are not included.
+
+          ### Quick Install
+
+          #### Windows (PowerShell)
+          \`\`\`powershell
+          irm https://raw.githubusercontent.com/lucasram20/claude-mods/main/agent-bridge/cli/install.ps1 | iex
+          \`\`\`
+
+          #### macOS & Linux (bash / zsh)
+          \`\`\`bash
+          curl -fsSL https://raw.githubusercontent.com/lucasram20/claude-mods/main/agent-bridge/cli/install.sh | sh
+          \`\`\`
+
+          ### What's Included
+          - Interactive Ink TUI installer (\`agent-bridge\`) with safe config backups for OpenCode (\`opencode.json\`) and Pi (\`settings.json\`)
+          - Native first-class \`agy-acp/*\` and \`kiro-acp/*\` model providers with per-model effort levels, native thinking/thought blocks, tool outputs, and token usage
+          - Isolated Google Antigravity CLI profile (\`~/.agent-bridge/antigravity\`) that never touches your main terminal \`agy\` login
+          - Reuses your existing \`kiro-cli\` login
+          - Built-in account disconnect (\`/agy-logout\`, \`/kiro-logout\`, and CLI disconnect menu)
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist-assets/* --clobber
+            gh release edit "$TAG" --title "Agent Bridge CLI v${VERSION}" --notes-file release-notes.md --latest=false
+          else
+            # Keep `--latest=false` so statusline's semantic-release `v*` releases keep the repo's Latest badge.
+            gh release create "$TAG" dist-assets/* \
+              --title "Agent Bridge CLI v${VERSION}" \
+              --notes-file release-notes.md \
+              --latest=false \
+              --target "${{ github.sha }}"
+          fi

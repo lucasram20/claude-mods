@@ -1,7 +1,7 @@
 // Offline stand-in for `kiro-cli` in tests.
 // Mirrors T3 Code's Kiro CLI v3 contract: `--version`, `whoami --format json`,
 // `chat --list-models --format json`, `login --use-device-flow`, and `acp --agent-engine=v3 --auth-method=cli`.
-import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { createInterface } from 'node:readline'
 
@@ -45,12 +45,19 @@ if (args[0] === 'chat' && args.includes('--list-models')) {
     JSON.stringify({
       default_model: 'auto',
       models: [
-        { model_id: 'auto', model_name: 'Auto' },
-        { model_id: 'claude-sonnet-5.5', model_name: 'Claude Sonnet 5.5' },
-        { model_id: 'claude-opus-5.5', model_name: 'Claude Opus 5.5' },
+        { model_id: 'auto', model_name: 'Auto', context_window_tokens: 200000 },
+        { model_id: 'claude-sonnet-5.5', model_name: 'Claude Sonnet 5.5', context_window_tokens: 1000000 },
+        { model_id: 'claude-opus-5.5', model_name: 'Claude Opus 5.5', context_window_tokens: 1000000 },
+        { model_id: 'claude-haiku-5.5', model_name: 'Claude Haiku 5.5', context_window_tokens: 500000 },
       ],
     }) + '\n',
   )
+  process.exit(0)
+}
+
+if (args[0] === 'logout') {
+  rmSync(authFile, { force: true })
+  process.stdout.write('Logged out.\n')
   process.exit(0)
 }
 
@@ -125,6 +132,7 @@ const buildConfigOptions = ({ includeModel = true } = {}) => {
         { value: 'auto', name: 'Auto' },
         { value: 'claude-sonnet-5.5', name: 'Claude Sonnet 5.5' },
         { value: 'claude-opus-5.5', name: 'Claude Opus 5.5' },
+        { value: 'claude-haiku-5.5', name: 'Claude Haiku 5.5' },
       ],
     })
   }
@@ -210,7 +218,32 @@ const handlePrompt = async (request) => {
 
   sendNotification('session/update', {
     sessionId,
-    update: { sessionUpdate: 'tool_call', toolCallId: 'ktc-1', title: 'Kiro file scan', kind: 'read', status: 'completed' },
+    update: {
+      sessionUpdate: 'agent_thought_chunk',
+      content: { type: 'text', text: `Kiro thinking on ${currentModel} (${currentEffort})` },
+    },
+  })
+  sendNotification('session/update', {
+    sessionId,
+    update: {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'ktc-1',
+      title: 'Kiro file scan',
+      kind: 'read',
+      status: 'in_progress',
+      rawInput: { path: 'src/index.ts' },
+    },
+  })
+  sendNotification('session/update', {
+    sessionId,
+    update: {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'ktc-1',
+      title: 'Kiro file scan',
+      kind: 'read',
+      status: 'completed',
+      rawOutput: { output: 'Scanned 3 files' },
+    },
   })
   sendNotification('session/update', {
     sessionId,

@@ -21,8 +21,8 @@ Click any mod below to open its dedicated guide and install instructions.
 | --- | --- | --- | --- |
 | 📊 [**statusline**](statusline/GUIDE.md) | ![Claude Code](https://img.shields.io/badge/Claude%20Code-D97706?style=flat-square&logo=anthropic&logoColor=white) | Themed status line with model, color-coded context bar, git status, now-playing track, and clock | `npx claude-mods-statusline` |
 | 🔀 [**better-diff**](better-diff/README.md) | ![Claude Code](https://img.shields.io/badge/Claude%20Code-D97706?style=flat-square&logo=anthropic&logoColor=white) | Side-by-side split diff for `Edit` and `Write` results with line numbers and syntax highlighting | [Guide](better-diff/README.md#install) |
-| 🌉 [**agent-bridge / opencode**](agent-bridge/opencode/README.md) | ![OpenCode](https://img.shields.io/badge/OpenCode-111827?style=flat-square&logo=terminal&logoColor=white) | First-class `agy-acp` (isolated) & `kiro-acp` (v3) model providers in `/models` + native OpenCode TUI dialogs | [Guide](agent-bridge/opencode/README.md#install) |
-| 🧩 [**agent-bridge / pi**](agent-bridge/pi/README.md) | ![Pi](https://img.shields.io/badge/Pi-7C3AED?style=flat-square&logo=terminal&logoColor=white) | First-class `agy-acp` (isolated) & `kiro-acp` (v3) model providers in `/model` + native Pi TUI dialogs & `/login` | `pi install ./agent-bridge/pi` |
+| 🌉 [**agent-bridge / opencode**](agent-bridge/opencode/README.md) | ![OpenCode](https://img.shields.io/badge/OpenCode-111827?style=flat-square&logo=terminal&logoColor=white) | First-class `agy-acp` (isolated) & `kiro-acp` (v3) model providers in `/models`, effort levels, thinking/tool blocks & TUI dialogs | [CLI Installer](agent-bridge/cli/README.md#quick-install) |
+| 🧩 [**agent-bridge / pi**](agent-bridge/pi/README.md) | ![Pi](https://img.shields.io/badge/Pi-7C3AED?style=flat-square&logo=terminal&logoColor=white) | First-class `agy-acp` (isolated) & `kiro-acp` (v3) model providers in `/model`, Shift+Tab effort levels, thinking blocks & `/login` | [CLI Installer](agent-bridge/cli/README.md#quick-install) |
 | 🔌 [**agent-bridge / server**](agent-bridge/server/README.md) | ![Claude Code](https://img.shields.io/badge/Claude%20Code-D97706?style=flat-square&logo=anthropic&logoColor=white) | Claude Code MCP plugin for isolated Google Antigravity CLI sign-in (`/agy-login`) | [Guide](agent-bridge/server/README.md#install) |
 
 > Overview of the shared ACP architecture & vendor ToS research: [`agent-bridge/README.md`](agent-bridge/README.md) · [`agent-bridge/RESEARCH.md`](agent-bridge/RESEARCH.md)
@@ -32,25 +32,27 @@ Click any mod below to open its dedicated guide and install instructions.
 ```text
 claude-mods/
 ├── .github/workflows/
-│   ├── ci-agent-bridge.yml       # Ubuntu/Windows/macOS CI for core, OpenCode, Pi & MCP
-│   ├── ci-better-diff.yml        # Claude Code validation & hook tests for better-diff
-│   ├── ci-statusline.yml         # Cross-platform matrix for statusline
-│   └── publish.yml               # Trusted npm release for statusline
-├── statusline/                   # Zero-dependency Claude Code status line (npm package)
-│   ├── GUIDE.md                  # Full usage & options guide
-│   ├── DEVELOPMENT.md            # Local dev & release notes
+│   ├── ci-agent-bridge.yml          # Ubuntu/Windows/macOS CI for core, CLI, OpenCode, Pi & MCP
+│   ├── ci-better-diff.yml           # Claude Code validation & hook tests for better-diff
+│   ├── ci-statusline.yml            # Cross-platform matrix for statusline
+│   ├── publish.yml                  # Trusted npm release for statusline
+│   └── release-agent-bridge-cli.yml # Cross-platform GitHub Release for Agent Bridge Ink CLI
+├── statusline/                      # Zero-dependency Claude Code status line (npm package)
+│   ├── GUIDE.md                     # Full usage & options guide
+│   ├── DEVELOPMENT.md               # Local dev & release notes
 │   └── src/
-├── better-diff/                  # Side-by-side split diff plugin for Claude Code
-│   ├── README.md                 # Plugin guide & install steps
+├── better-diff/                     # Side-by-side split diff plugin for Claude Code
+│   ├── README.md                    # Plugin guide & install steps
 │   └── hooks/
-├── agent-bridge/                 # Antigravity & Kiro ACP bridge + Claude Code MCP plugin
-│   ├── README.md                 # Architecture overview & permission modes
-│   ├── RESEARCH.md               # Vendor terms & T3 Code ACP notes
-│   ├── core/                     # Shared dependency-free ACP client, permissions & providers
-│   ├── opencode/                 # Dedicated OpenCode v2 plugin + README
-│   ├── pi/                       # Dedicated Pi v1.8 extension package + README
-│   ├── server/                   # Existing Claude Code MCP plugin + README
-│   └── test/                     # Offline node:test suite (fake-agy.mjs & fake-kiro.mjs)
+├── agent-bridge/                    # Antigravity & Kiro ACP bridge + Ink CLI + Claude Code MCP
+│   ├── README.md                    # Architecture overview, quick install & permission modes
+│   ├── RESEARCH.md                  # Vendor terms & T3 Code ACP notes
+│   ├── cli/                         # TypeScript + Ink cross-platform installer CLI (OpenCode & Pi)
+│   ├── core/                        # Shared dependency-free ACP client, permissions & providers
+│   ├── opencode/                    # Dedicated OpenCode v2 plugin + README
+│   ├── pi/                          # Dedicated Pi v1.8 extension package + README
+│   ├── server/                      # Existing Claude Code MCP plugin + README
+│   └── test/                        # Offline node:test suite (fake-agy.mjs & fake-kiro.mjs)
 ├── CLAUDE.md                     # Repo conventions, commit rules & CI layout
 └── LICENSE                       # MIT
 ```

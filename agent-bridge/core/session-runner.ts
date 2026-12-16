@@ -9,12 +9,14 @@ import {
 import type {
   AcpConfigOption,
   PermissionMode,
+  PlanEntry,
   ProviderId,
   RecordedToolCall,
   SessionSummary,
   TurnEvent,
   TurnRequest,
   TurnResult,
+  TurnUsage,
 } from './types.ts'
 
 export interface ManagedSession {
@@ -25,6 +27,7 @@ export interface ManagedSession {
   client: AcpClient
   configOptions: AcpConfigOption[]
   configUpdateCount: number
+  configWaiters: Set<() => void>
   model?: string
   agent?: string
   effort?: string
@@ -40,6 +43,7 @@ interface ActiveTurnState {
   text: string
   thoughts: string
   toolCalls: Map<string, RecordedToolCall>
+  usage?: TurnUsage
   permissionMode: PermissionMode
   onEvent?: (event: TurnEvent) => void
   onPermission?: TurnRequest['onPermission']
@@ -69,21 +73,182 @@ export interface SessionPoolOptions {
   hooks: SessionLifecycleHooks
 }
 
+const MAX_TOOL_OUTPUT_CHARS = 16_000
+
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : undefined
 }
 
+function finiteNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
 function extractChunkText(content: unknown): string {
   if (typeof content === 'string') return content
-  const record = asRecord(content)
-  if (!record) return ''
-  if (typeof record.text === 'string') return record.text
   if (Array.isArray(content)) {
     return content.map((part) => extractChunkText(part)).join('')
   }
+  const record = asRecord(content)
+  if (!record) return ''
+  if (typeof record.text === 'string') return record.text
+  const nested = asRecord(record.content)
+  if (nested && typeof nested.text === 'string') return nested.text
+  const resource = asRecord(record.resource)
+  if (resource && typeof resource.text === 'string') return resource.text
   return ''
+}
+
+function extractLocations(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const paths: string[] = []
+  for (const item of value) {
+    if (typeof item === 'string' && item.trim()) {
+      paths.push(item.trim())
+      continue
+    }
+    const record = asRecord(item)
+    const candidate = typeof record?.path === 'string' ? record.path.trim() : undefined
+    if (candidate) paths.push(candidate)
+  }
+  return paths.length > 0 ? paths : undefined
+}
+
+function extractToolInput(rawInput: unknown, locations?: readonly string[]): Record<string, unknown> | undefined {
+  const record = asRecord(rawInput)
+  if (record && Object.keys(record).length > 0) return record
+  if (typeof rawInput === 'string' && rawInput.trim()) {
+    try {
+      const parsed = JSON.parse(rawInput)
+      const parsedRecord = asRecord(parsed)
+      if (parsedRecord && Object.keys(parsedRecord).length > 0) return parsedRecord
+    } catch {
+      return { input: rawInput.trim().slice(0, 2_000) }
+    }
+  }
+  if (locations && locations.length > 0) {
+    return locations.length === 1 ? { path: locations[0] } : { paths: [...locations] }
+  }
+  return undefined
+}
+
+function formatDiffSnippet(path: string, oldText: string | undefined, newText: string | undefined): string {
+  const header = `[diff: ${path}]`
+  if (oldText === undefined && newText === undefined) return header
+  const oldLines = (oldText ?? '').split(/\r?\n/).slice(0, 20).map((line) => `- ${line}`)
+  const newLines = (newText ?? '').split(/\r?\n/).slice(0, 20).map((line) => `+ ${line}`)
+  const body = [...(oldText ? oldLines : []), ...(newText ? newLines : [])].join('\n')
+  return body ? `${header}\n${body}` : header
+}
+
+function extractToolContent(content: unknown): string {
+  if (!Array.isArray(content)) return ''
+  const parts: string[] = []
+  for (const item of content.slice(0, 12)) {
+    const record = asRecord(item)
+    if (!record) {
+      if (typeof item === 'string' && item.trim()) parts.push(item.trim())
+      continue
+    }
+    if (record.type === 'diff') {
+      const path = typeof record.path === 'string' && record.path.trim() ? record.path.trim() : 'file'
+      const oldText = typeof record.oldText === 'string' ? record.oldText : undefined
+      const newText = typeof record.newText === 'string' ? record.newText : undefined
+      parts.push(formatDiffSnippet(path, oldText, newText))
+    } else if (record.type === 'content') {
+      const text = extractChunkText(record.content)
+      if (text.trim()) parts.push(text.trim())
+    } else if (record.type === 'terminal') {
+      const terminalId = typeof record.terminalId === 'string' ? record.terminalId : ''
+      if (terminalId) parts.push(`[terminal: ${terminalId}]`)
+    } else {
+      const text = extractChunkText(record)
+      if (text.trim()) parts.push(text.trim())
+    }
+  }
+  return parts.join('\n').slice(0, MAX_TOOL_OUTPUT_CHARS)
+}
+
+function extractRawOutput(rawOutput: unknown): string {
+  if (typeof rawOutput === 'string') return rawOutput.trim().slice(0, MAX_TOOL_OUTPUT_CHARS)
+  const record = asRecord(rawOutput)
+  if (record) {
+    const text =
+      (typeof record.output === 'string' && record.output) ||
+      (typeof record.stdout === 'string' && record.stdout) ||
+      (typeof record.text === 'string' && record.text) ||
+      (typeof record.content === 'string' && record.content) ||
+      (typeof record.error === 'string' && record.error) ||
+      (typeof record.message === 'string' && record.message)
+    if (text && text.trim()) return text.trim().slice(0, MAX_TOOL_OUTPUT_CHARS)
+    try {
+      const encoded = JSON.stringify(record, null, 2)
+      if (encoded && encoded !== '{}') return encoded.slice(0, MAX_TOOL_OUTPUT_CHARS)
+    } catch {
+      return ''
+    }
+  }
+  if (Array.isArray(rawOutput)) {
+    const joined = extractToolContent(rawOutput)
+    if (joined) return joined
+  }
+  return ''
+}
+
+function extractUsage(value: unknown): TurnUsage | undefined {
+  const record = asRecord(value)
+  if (!record) return undefined
+  const inputTokens = finiteNumber(record.inputTokens) ?? finiteNumber(record.input_tokens)
+  const outputTokens = finiteNumber(record.outputTokens) ?? finiteNumber(record.output_tokens)
+  const cachedReadTokens = finiteNumber(record.cachedReadTokens) ?? finiteNumber(record.cached_read_tokens)
+  const cachedWriteTokens = finiteNumber(record.cachedWriteTokens) ?? finiteNumber(record.cached_write_tokens)
+  const thoughtTokens = finiteNumber(record.thoughtTokens) ?? finiteNumber(record.thought_tokens)
+  const totalTokens = finiteNumber(record.totalTokens) ?? finiteNumber(record.total_tokens) ?? finiteNumber(record.used)
+  if (
+    inputTokens === undefined &&
+    outputTokens === undefined &&
+    cachedReadTokens === undefined &&
+    cachedWriteTokens === undefined &&
+    thoughtTokens === undefined &&
+    totalTokens === undefined
+  ) {
+    return undefined
+  }
+  return {
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(cachedReadTokens !== undefined ? { cachedReadTokens } : {}),
+    ...(cachedWriteTokens !== undefined ? { cachedWriteTokens } : {}),
+    ...(thoughtTokens !== undefined ? { thoughtTokens } : {}),
+    ...(totalTokens !== undefined ? { totalTokens } : {}),
+  }
+}
+
+function mergeUsage(previous: TurnUsage | undefined, next: TurnUsage | undefined): TurnUsage | undefined {
+  if (!next) return previous
+  return { ...previous, ...next }
+}
+
+function extractKiroBreakdownUsage(meta: unknown): TurnUsage | undefined {
+  const root = asRecord(meta)
+  const kiro = asRecord(root?.kiro)
+  const breakdown = asRecord(kiro?.breakdown)
+  if (!breakdown) return undefined
+  const tools = finiteNumber(asRecord(breakdown.tools)?.tokens) ?? 0
+  const prompts = finiteNumber(asRecord(breakdown.yourPrompts)?.tokens) ?? 0
+  const contextFiles = finiteNumber(asRecord(breakdown.contextFiles)?.tokens) ?? 0
+  const sessionFiles = finiteNumber(asRecord(breakdown.sessionFiles)?.tokens) ?? 0
+  const memory = finiteNumber(asRecord(breakdown.memory)?.tokens) ?? 0
+  const responses = finiteNumber(asRecord(breakdown.kiroResponses)?.tokens) ?? 0
+  const inputTokens = tools + prompts + contextFiles + sessionFiles + memory
+  const totalTokens = inputTokens + responses
+  if (totalTokens <= 0) return undefined
+  return {
+    inputTokens,
+    ...(responses > 0 ? { outputTokens: responses } : {}),
+    totalTokens,
+  }
 }
 
 export function extractConfigOptions(value: unknown): AcpConfigOption[] {
@@ -117,8 +282,37 @@ export async function setSessionConfigOption(
   }
   if (session.configUpdateCount === updatesBefore) {
     const updated = extractConfigOptions(reply.result)
-    if (updated.length > 0) session.configOptions = updated
+    if (updated.length > 0) {
+      session.configOptions = updated
+      for (const notify of session.configWaiters) notify()
+    }
   }
+}
+
+/**
+ * Waits briefly for a `config_option_update` matching `predicate`.
+ * Matches T3 Code's bounded wait for Kiro to advertise `effortLevel` after a model switch.
+ */
+export async function waitForConfigOptions(
+  session: ManagedSession,
+  predicate: (options: readonly AcpConfigOption[]) => boolean,
+  timeoutMs: number,
+): Promise<boolean> {
+  if (predicate(session.configOptions)) return true
+  if (timeoutMs <= 0) return false
+  return new Promise((resolve) => {
+    const done = (matched: boolean) => {
+      clearTimeout(timer)
+      session.configWaiters.delete(check)
+      resolve(matched)
+    }
+    const check = () => {
+      if (predicate(session.configOptions)) done(true)
+    }
+    const timer = setTimeout(() => done(predicate(session.configOptions)), timeoutMs)
+    timer.unref()
+    session.configWaiters.add(check)
+  })
 }
 
 /**
@@ -177,6 +371,7 @@ export function createSessionPool(options: SessionPoolOptions) {
       if (next.length > 0) {
         session.configOptions = next
         session.configUpdateCount += 1
+        for (const notify of session.configWaiters) notify()
       }
       return
     }
@@ -184,7 +379,7 @@ export function createSessionPool(options: SessionPoolOptions) {
     const turn = session.activeTurn
     if (!turn) return
 
-    if (kind === 'agent_message_chunk') {
+    if (kind === 'agent_message_chunk' || kind === 'agent_message') {
       const text = extractChunkText(update.content)
       if (text) {
         turn.text += text
@@ -193,11 +388,44 @@ export function createSessionPool(options: SessionPoolOptions) {
       return
     }
 
-    if (kind === 'agent_thought_chunk') {
+    if (kind === 'agent_thought_chunk' || kind === 'agent_thought') {
       const text = extractChunkText(update.content)
       if (text) {
         turn.thoughts += text
         turn.onEvent?.({ type: 'thought', text })
+      }
+      return
+    }
+
+    if (kind === 'usage_update') {
+      const usage = extractUsage(update)
+      if (usage) {
+        turn.usage = mergeUsage(turn.usage, usage)
+        turn.onEvent?.({ type: 'usage', usage: turn.usage! })
+      }
+      return
+    }
+
+    if (kind === 'session_info_update') {
+      const kiroUsage = extractKiroBreakdownUsage(update._meta)
+      if (kiroUsage) {
+        turn.usage = mergeUsage(turn.usage, kiroUsage)
+        turn.onEvent?.({ type: 'usage', usage: turn.usage! })
+      }
+      return
+    }
+
+    if (kind === 'plan' && Array.isArray(update.entries)) {
+      const entries: PlanEntry[] = []
+      for (const rawEntry of update.entries) {
+        const entry = asRecord(rawEntry)
+        const content = typeof entry?.content === 'string' ? entry.content.trim() : ''
+        if (!content) continue
+        const status = typeof entry?.status === 'string' && entry.status.trim() ? entry.status.trim() : 'pending'
+        entries.push({ content, status })
+      }
+      if (entries.length > 0) {
+        turn.onEvent?.({ type: 'plan', entries })
       }
       return
     }
@@ -211,11 +439,23 @@ export function createSessionPool(options: SessionPoolOptions) {
         (typeof update.kind === 'string' ? update.kind : 'Tool call')
       const toolKind = (typeof update.kind === 'string' && update.kind) || existing?.kind
       const status = (typeof update.status === 'string' && update.status) || existing?.status
+      const locations = extractLocations(update.locations) ?? existing?.locations
+      const input = extractToolInput(update.rawInput, locations) ?? existing?.input
+      const chunkOutput = [extractToolContent(update.content), extractRawOutput(update.rawOutput)]
+        .filter((piece) => piece.length > 0)
+        .join('\n')
+        .slice(0, MAX_TOOL_OUTPUT_CHARS)
+      const output = chunkOutput || existing?.output
+      const isError = status === 'failed' ? true : existing?.isError
       const recorded: RecordedToolCall = {
         id: toolCallId,
         title,
         ...(toolKind ? { kind: toolKind } : {}),
         ...(status ? { status } : {}),
+        ...(input ? { input } : {}),
+        ...(output ? { output } : {}),
+        ...(locations ? { locations } : {}),
+        ...(isError ? { isError } : {}),
       }
       turn.toolCalls.set(toolCallId, recorded)
       turn.onEvent?.({
@@ -224,6 +464,10 @@ export function createSessionPool(options: SessionPoolOptions) {
         title,
         ...(toolKind ? { kind: toolKind } : {}),
         ...(status ? { status } : {}),
+        ...(input ? { input } : {}),
+        ...(output ? { output } : {}),
+        ...(locations ? { locations } : {}),
+        ...(isError ? { isError } : {}),
       })
     }
   }
@@ -295,6 +539,7 @@ export function createSessionPool(options: SessionPoolOptions) {
       client: opened.client,
       configOptions: opened.configOptions,
       configUpdateCount: 0,
+      configWaiters: new Set(),
       permissionMode: request.permissionMode ?? 'supervised',
       sessionApproved: false,
       createdAt: now,
@@ -359,6 +604,8 @@ export function createSessionPool(options: SessionPoolOptions) {
         throw new Error(`${options.provider} answered "${reply.error.message}" (code ${reply.error.code}).`)
       }
       const result = asRecord(reply.result)
+      const promptUsage = extractUsage(result?.usage)
+      const finalUsage = mergeUsage(turn.usage, promptUsage)
       const stopReason =
         (typeof result?.stopReason === 'string' && result.stopReason) || (aborted ? 'cancelled' : 'end_turn')
       session.turns += 1
@@ -374,6 +621,7 @@ export function createSessionPool(options: SessionPoolOptions) {
         ...(session.effort ? { effort: session.effort } : {}),
         permissionMode: session.permissionMode,
         toolCalls: [...turn.toolCalls.values()],
+        ...(finalUsage ? { usage: finalUsage } : {}),
       }
     } catch (error) {
       if (session.client.isClosed()) {

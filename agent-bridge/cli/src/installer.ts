@@ -1,0 +1,414 @@
+import { spawn } from 'node:child_process'
+import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+export type InstallTarget = 'all' | 'opencode' | 'pi'
+
+export interface BinaryCheck {
+  installed: boolean
+  version?: string
+}
+
+export interface HostConfigState {
+  configPath: string
+  configExists: boolean
+  installed: boolean
+  registeredPath?: string
+}
+
+export interface EnvironmentReport {
+  platform: NodeJS.Platform
+  bridgeHome: string
+  runtimeDir: string
+  runtimeInstalled: boolean
+  antigravityProfileDir: string
+  opencodeBin: BinaryCheck
+  piBin: BinaryCheck
+  agyBin: BinaryCheck
+  kiroBin: BinaryCheck
+  opencodeConfig: HostConfigState
+  piConfig: HostConfigState
+}
+
+export interface InstallResult {
+  runtimeDir: string
+  opencode?: { configPath: string; pluginPath: string; backupPath?: string; reloaded: boolean }
+  pi?: { configPath: string; packagePath: string; backupPath?: string }
+  warnings: string[]
+}
+
+export interface UninstallResult {
+  opencode?: { configPath: string; removed: boolean; reloaded: boolean }
+  pi?: { configPath: string; removed: boolean }
+  runtimeRemoved: boolean
+}
+
+export interface InstallerPaths {
+  homeDir: string
+  bridgeHome: string
+  runtimeDir: string
+  antigravityProfileDir: string
+  opencodeConfigPath: string
+  piSettingsPath: string
+  runtimeSourceDir?: string
+}
+
+export function normalizeConfigPath(p: string): string {
+  return p.replace(/\\/g, '/')
+}
+
+export function resolveInstallerPaths(env: NodeJS.ProcessEnv = process.env, homeOverride?: string): InstallerPaths {
+  const home = homeOverride ?? homedir()
+  const bridgeHome = env.AGENT_BRIDGE_HOME?.trim()
+    ? resolve(env.AGENT_BRIDGE_HOME.trim())
+    : join(home, '.agent-bridge')
+  const xdgConfig = env.XDG_CONFIG_HOME?.trim()
+  const opencodeConfigPath = xdgConfig
+    ? join(resolve(xdgConfig), 'opencode', 'opencode.json')
+    : join(home, '.config', 'opencode', 'opencode.json')
+  const piDir = env.PI_CODING_AGENT_DIR?.trim()
+    ? resolve(env.PI_CODING_AGENT_DIR.trim())
+    : join(home, '.pi', 'agent')
+  const piSettingsPath = join(piDir, 'settings.json')
+  return {
+    homeDir: home,
+    bridgeHome,
+    runtimeDir: join(bridgeHome, 'runtime'),
+    antigravityProfileDir: join(bridgeHome, 'antigravity'),
+    opencodeConfigPath,
+    piSettingsPath,
+  }
+}
+
+/**
+ * Finds the source directory containing Agent Bridge's `core/`, `opencode/`, and `pi/` folders.
+ * Works both inside a packaged GitHub Release archive (`../runtime`) and inside a git checkout (`../..`).
+ */
+export function resolveRuntimeSourceDir(fromModuleUrl: string = import.meta.url): string {
+  const here = dirname(fileURLToPath(fromModuleUrl))
+  const candidates = [
+    resolve(here, '..', 'runtime'),
+    resolve(here, '..', '..'),
+    resolve(here, '..', '..', '..'),
+  ]
+  for (const dir of candidates) {
+    if (
+      existsSync(join(dir, 'core', 'bridge.ts')) &&
+      existsSync(join(dir, 'opencode', 'package.json')) &&
+      existsSync(join(dir, 'pi', 'package.json'))
+    ) {
+      return dir
+    }
+  }
+  throw new Error(
+    'Could not locate Agent Bridge runtime files (core/, opencode/, pi/). Re-run the installer from a release archive or the claude-mods repo.',
+  )
+}
+
+function runCommandQuick(command: string, args: readonly string[], timeoutMs = 4_000): Promise<{ ok: boolean; output: string }> {
+  const execOnce = (program: string, argv: readonly string[]): Promise<{ ok: boolean; output: string; enoent?: boolean }> =>
+    new Promise((resolvePromise) => {
+      let stdout = ''
+      let stderr = ''
+      let settled = false
+      const finish = (ok: boolean, enoent = false) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolvePromise({ ok, output: `${stdout}\n${stderr}`.trim(), ...(enoent ? { enoent: true } : {}) })
+      }
+      const child = spawn(program, argv, {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      })
+      child.stdout.setEncoding('utf8')
+      child.stderr.setEncoding('utf8')
+      child.stdout.on('data', (chunk: string) => {
+        stdout += chunk
+      })
+      child.stderr.on('data', (chunk: string) => {
+        stderr += chunk
+      })
+      const timer = setTimeout(() => {
+        try {
+          child.kill()
+        } catch {
+          // Ignore already-exited child.
+        }
+        finish(false)
+      }, timeoutMs)
+      timer.unref()
+      child.once('error', (error: NodeJS.ErrnoException) => finish(false, error.code === 'ENOENT'))
+      child.once('exit', (code) => finish(code === 0))
+    })
+
+  return execOnce(command, args).then((first) => {
+    if (!first.enoent || process.platform !== 'win32') return { ok: first.ok, output: first.output }
+    // On Windows, npm-installed CLIs (`pi`, `opencode`) ship as `.cmd` shims; Node 22+ requires `cmd.exe /c` without `shell: true`.
+    return execOnce('cmd.exe', ['/d', '/s', '/c', `${command}.cmd`, ...args]).then((res) => ({
+      ok: res.ok,
+      output: res.output,
+    }))
+  })
+}
+
+function parseVersionToken(output: string): string | undefined {
+  return /\b(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/.exec(output)?.[1]
+}
+
+export async function probeBinary(command: string): Promise<BinaryCheck> {
+  const res = await runCommandQuick(command, ['--version'])
+  if (!res.ok) return { installed: false }
+  const version = parseVersionToken(res.output)
+  return { installed: true, ...(version ? { version } : {}) }
+}
+
+function isAgentBridgePath(entry: string, kind: 'opencode' | 'pi', baseDir: string): boolean {
+  const trimmed = entry.trim()
+  if (!trimmed || trimmed.startsWith('npm:') || trimmed.startsWith('git:')) return false
+  const resolved = isAbsolute(trimmed) ? trimmed : resolve(baseDir, trimmed)
+  const norm = normalizeConfigPath(resolved).replace(/\/+$/, '').toLowerCase()
+  return (
+    norm.endsWith(`/agent-bridge/${kind}`) ||
+    norm.endsWith(`/.agent-bridge/runtime/${kind}`) ||
+    norm.endsWith(`/agent-bridge/runtime/${kind}`)
+  )
+}
+
+function readJsonObject(filePath: string): Record<string, unknown> {
+  if (!existsSync(filePath)) return {}
+  const raw = readFileSync(filePath, 'utf8').trim()
+  if (!raw) return {}
+  const parsed: unknown = JSON.parse(raw)
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`Expected a JSON object in ${filePath}`)
+  }
+  return parsed as Record<string, unknown>
+}
+
+function ensureBackup(filePath: string): string | undefined {
+  if (!existsSync(filePath)) return undefined
+  const backupPath = `${filePath}.bak-pre-agent-bridge`
+  if (!existsSync(backupPath)) {
+    copyFileSync(filePath, backupPath)
+  }
+  return backupPath
+}
+
+export function inspectHostConfigs(paths: InstallerPaths): {
+  opencodeConfig: HostConfigState
+  piConfig: HostConfigState
+} {
+  const inspectOne = (configPath: string, key: 'plugins' | 'packages', kind: 'opencode' | 'pi'): HostConfigState => {
+    const configExists = existsSync(configPath)
+    if (!configExists) return { configPath, configExists: false, installed: false }
+    try {
+      const data = readJsonObject(configPath)
+      const list = Array.isArray(data[key]) ? data[key] : []
+      const baseDir = dirname(configPath)
+      const found = list.find(
+        (entry): entry is string => typeof entry === 'string' && isAgentBridgePath(entry, kind, baseDir),
+      )
+      return {
+        configPath,
+        configExists: true,
+        installed: Boolean(found),
+        ...(found ? { registeredPath: found } : {}),
+      }
+    } catch {
+      return { configPath, configExists: true, installed: false }
+    }
+  }
+  return {
+    opencodeConfig: inspectOne(paths.opencodeConfigPath, 'plugins', 'opencode'),
+    piConfig: inspectOne(paths.piSettingsPath, 'packages', 'pi'),
+  }
+}
+
+export async function inspectEnvironment(
+  paths: InstallerPaths = resolveInstallerPaths(),
+): Promise<EnvironmentReport> {
+  const [opencodeBin, piBin, agyBin, kiroBin] = await Promise.all([
+    probeBinary('opencode'),
+    probeBinary('pi'),
+    probeBinary('agy'),
+    probeBinary('kiro-cli'),
+  ])
+  const { opencodeConfig, piConfig } = inspectHostConfigs(paths)
+  const runtimeInstalled =
+    existsSync(join(paths.runtimeDir, 'core', 'bridge.ts')) &&
+    existsSync(join(paths.runtimeDir, 'opencode', 'package.json')) &&
+    existsSync(join(paths.runtimeDir, 'pi', 'package.json'))
+
+  return {
+    platform: process.platform,
+    bridgeHome: paths.bridgeHome,
+    runtimeDir: paths.runtimeDir,
+    runtimeInstalled,
+    antigravityProfileDir: paths.antigravityProfileDir,
+    opencodeBin,
+    piBin,
+    agyBin,
+    kiroBin,
+    opencodeConfig,
+    piConfig,
+  }
+}
+
+/**
+ * Copies ONLY Agent Bridge's `core/`, `opencode/`, and `pi/` runtime folders into `runtimeDir`.
+ * Statusline, better-diff, tests, and CLI files are intentionally excluded.
+ */
+export function syncRuntimeFiles(sourceDir: string, runtimeDir: string): void {
+  const resolvedSource = resolve(sourceDir)
+  const resolvedDest = resolve(runtimeDir)
+  if (resolvedSource === resolvedDest) return
+  mkdirSync(resolvedDest, { recursive: true })
+  for (const subdir of ['core', 'opencode', 'pi']) {
+    const src = join(resolvedSource, subdir)
+    const dst = join(resolvedDest, subdir)
+    if (!existsSync(src)) {
+      throw new Error(`Missing required Agent Bridge directory: ${src}`)
+    }
+    rmSync(dst, { recursive: true, force: true })
+    cpSync(src, dst, { recursive: true })
+  }
+}
+
+export function patchOpenCodeConfig(
+  configPath: string,
+  pluginDir: string,
+): { configPath: string; pluginPath: string; backupPath?: string } {
+  const normalized = normalizeConfigPath(resolve(pluginDir))
+  const backupPath = ensureBackup(configPath)
+  const data = readJsonObject(configPath)
+  const baseDir = dirname(configPath)
+  const existing = Array.isArray(data.plugins) ? data.plugins.filter((entry): entry is string => typeof entry === 'string') : []
+  const filtered = existing.filter((entry) => !isAgentBridgePath(entry, 'opencode', baseDir))
+  filtered.push(normalized)
+  data.plugins = filtered
+  mkdirSync(dirname(configPath), { recursive: true })
+  writeFileSync(configPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8')
+  return { configPath, pluginPath: normalized, ...(backupPath ? { backupPath } : {}) }
+}
+
+export function unpatchOpenCodeConfig(configPath: string): { configPath: string; removed: boolean } {
+  if (!existsSync(configPath)) return { configPath, removed: false }
+  const data = readJsonObject(configPath)
+  if (!Array.isArray(data.plugins)) return { configPath, removed: false }
+  const baseDir = dirname(configPath)
+  const before = data.plugins.length
+  const next = data.plugins.filter(
+    (entry) => !(typeof entry === 'string' && isAgentBridgePath(entry, 'opencode', baseDir)),
+  )
+  if (next.length === before) return { configPath, removed: false }
+  data.plugins = next
+  writeFileSync(configPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8')
+  return { configPath, removed: true }
+}
+
+export function patchPiSettings(
+  settingsPath: string,
+  packageDir: string,
+): { configPath: string; packagePath: string; backupPath?: string } {
+  const normalized = normalizeConfigPath(resolve(packageDir))
+  const backupPath = ensureBackup(settingsPath)
+  const data = readJsonObject(settingsPath)
+  const baseDir = dirname(settingsPath)
+  const existing = Array.isArray(data.packages) ? data.packages.filter((entry): entry is string => typeof entry === 'string') : []
+  const filtered = existing.filter((entry) => !isAgentBridgePath(entry, 'pi', baseDir))
+  filtered.push(normalized)
+  data.packages = filtered
+  mkdirSync(dirname(settingsPath), { recursive: true })
+  writeFileSync(settingsPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8')
+  return { configPath: settingsPath, packagePath: normalized, ...(backupPath ? { backupPath } : {}) }
+}
+
+export function unpatchPiSettings(settingsPath: string): { configPath: string; removed: boolean } {
+  if (!existsSync(settingsPath)) return { configPath: settingsPath, removed: false }
+  const data = readJsonObject(settingsPath)
+  if (!Array.isArray(data.packages)) return { configPath: settingsPath, removed: false }
+  const baseDir = dirname(settingsPath)
+  const before = data.packages.length
+  const next = data.packages.filter(
+    (entry) => !(typeof entry === 'string' && isAgentBridgePath(entry, 'pi', baseDir)),
+  )
+  if (next.length === before) return { configPath: settingsPath, removed: false }
+  data.packages = next
+  writeFileSync(settingsPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8')
+  return { configPath: settingsPath, removed: true }
+}
+
+export async function installAgentBridge(
+  target: InstallTarget,
+  paths: InstallerPaths = resolveInstallerPaths(),
+  options: { reloadOpenCode?: boolean } = {},
+): Promise<InstallResult> {
+  const sourceDir = paths.runtimeSourceDir ?? resolveRuntimeSourceDir()
+  syncRuntimeFiles(sourceDir, paths.runtimeDir)
+
+  const warnings: string[] = []
+  let opencode: InstallResult['opencode']
+  let pi: InstallResult['pi']
+
+  if (target === 'all' || target === 'opencode') {
+    const patched = patchOpenCodeConfig(paths.opencodeConfigPath, join(paths.runtimeDir, 'opencode'))
+    let reloaded = false
+    if (options.reloadOpenCode !== false) {
+      const reloadRes = await runCommandQuick('opencode', ['reload'], 5_000)
+      reloaded = reloadRes.ok
+      if (!reloaded) {
+        warnings.push('OpenCode was not reloaded automatically (restart OpenCode or run `opencode reload`).')
+      }
+    }
+    opencode = { ...patched, reloaded }
+  }
+
+  if (target === 'all' || target === 'pi') {
+    pi = patchPiSettings(paths.piSettingsPath, join(paths.runtimeDir, 'pi'))
+  }
+
+  return {
+    runtimeDir: paths.runtimeDir,
+    ...(opencode ? { opencode } : {}),
+    ...(pi ? { pi } : {}),
+    warnings,
+  }
+}
+
+export async function uninstallAgentBridge(
+  target: InstallTarget,
+  paths: InstallerPaths = resolveInstallerPaths(),
+  options: { removeRuntime?: boolean; reloadOpenCode?: boolean } = {},
+): Promise<UninstallResult> {
+  let opencode: UninstallResult['opencode']
+  let pi: UninstallResult['pi']
+
+  if (target === 'all' || target === 'opencode') {
+    const removed = unpatchOpenCodeConfig(paths.opencodeConfigPath)
+    let reloaded = false
+    if (removed.removed && options.reloadOpenCode !== false) {
+      const reloadRes = await runCommandQuick('opencode', ['reload'], 5_000)
+      reloaded = reloadRes.ok
+    }
+    opencode = { ...removed, reloaded }
+  }
+
+  if (target === 'all' || target === 'pi') {
+    pi = unpatchPiSettings(paths.piSettingsPath)
+  }
+
+  let runtimeRemoved = false
+  if (options.removeRuntime && target === 'all' && existsSync(paths.runtimeDir)) {
+    rmSync(paths.runtimeDir, { recursive: true, force: true })
+    runtimeRemoved = true
+  }
+
+  return {
+    ...(opencode ? { opencode } : {}),
+    ...(pi ? { pi } : {}),
+    runtimeRemoved,
+  }
+}
