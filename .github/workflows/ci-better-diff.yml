@@ -24,11 +24,11 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: 26
 
       # The plugin is checked by Claude Code itself: its manifest, its hooks module and its tests.
       - name: Install Claude Code
