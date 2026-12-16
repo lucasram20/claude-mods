@@ -10,21 +10,26 @@ Brings **Google Antigravity CLI** (`agy acp`, isolated profile) and **Kiro CLI**
 - **Antigravity (`agy acp`)** runs in its own isolated profile (`~/.agent-bridge/antigravity`, or `$AGENT_BRIDGE_HOME/antigravity`) kept completely apart from your main terminal `agy` login.
 - **Kiro (`kiro-cli acp`)** uses your already-installed `kiro-cli` login via `--auth-method=cli` without reading or exporting tokens.
 
-## Quick Install (Interactive Ink CLI — OpenCode & Pi only)
+## Quick Install & Update (Interactive Ink CLI — OpenCode & Pi only)
 
-Install the standalone **Agent Bridge CLI** (excludes `statusline` and `better-diff`):
+Install or update **Agent Bridge** across all three platforms (excludes `statusline` and `better-diff`). Re-running the same command detects your installed OpenCode / Pi version and updates only when a newer release exists (or skips if already on the latest version):
 
 **Windows (PowerShell):**
 ```powershell
 irm https://raw.githubusercontent.com/lucasram20/claude-mods/main/agent-bridge/cli/install.ps1 | iex
 ```
 
-**macOS & Linux (bash / zsh):**
+**macOS (bash / zsh):**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/lucasram20/claude-mods/main/agent-bridge/cli/install.sh | sh
 ```
 
-See [`cli/README.md`](cli/README.md) for non-interactive flags (`--install`, `--uninstall`, `--status`) and release archives.
+**Linux (bash / zsh / sh):**
+```bash
+curl -fsSL https://raw.githubusercontent.com/lucasram20/claude-mods/main/agent-bridge/cli/install.sh | sh
+```
+
+Once installed, run `agent-bridge` anytime to launch the interactive Ink UI (with live environment loader, install/update, isolated Antigravity sign-in, Kiro sign-in, account disconnect, and uninstall), or run `agent-bridge --update` / `agent-bridge --status`. See [`cli/README.md`](cli/README.md) for all flags and release archives.
 
 ## Host Guides
 

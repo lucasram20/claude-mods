@@ -5,14 +5,17 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import {
+  compareSemver,
   inspectHostConfigs,
   installAgentBridge,
   patchOpenCodeConfig,
   patchPiSettings,
+  readVersionStamp,
   resolveInstallerPaths,
   uninstallAgentBridge,
   unpatchOpenCodeConfig,
   unpatchPiSettings,
+  updateInstalledAgentBridge,
 } from '../src/installer.ts'
 
 const BRIDGE_ROOT = resolve(import.meta.dirname, '..', '..')
@@ -130,6 +133,43 @@ test('built standalone CLI bundle executes --help and --version cleanly with zer
   const help = execFileSync(process.execPath, [DIST_CLI, '--help'], { encoding: 'utf8', windowsHide: true })
   assert.match(help, /Antigravity & Kiro ACP/i)
   assert.match(help, /--install/)
+  assert.match(help, /--update/)
   const version = execFileSync(process.execPath, [DIST_CLI, '--version'], { encoding: 'utf8', windowsHide: true }).trim()
   assert.match(version, /^\d+\.\d+\.\d+/)
+})
+
+test('detects installed OpenCode/Pi host(s) and updates only when a newer version is available', async (context) => {
+  const { paths } = makeSandbox(context)
+
+  assert.equal(compareSemver('0.1.1', '0.1.0'), 1)
+  assert.equal(compareSemver('0.1.1', '0.1.1'), 0)
+  assert.equal(compareSemver('0.1.0', '0.2.0'), -1)
+
+  // Fresh machine -> not installed yet.
+  const fresh = await updateInstalledAgentBridge('0.1.0', paths, { reloadOpenCode: false })
+  assert.equal(fresh.status, 'not-installed')
+  assert.deepEqual(fresh.targets, [])
+
+  // Install OpenCode ONLY at v0.1.0.
+  await installAgentBridge('opencode', paths, { reloadOpenCode: false, version: '0.1.0' })
+  assert.equal(readVersionStamp(paths.runtimeDir)?.version, '0.1.0')
+
+  // Re-running at v0.1.0 reports up-to-date and does not install Pi.
+  const same = await updateInstalledAgentBridge('0.1.0', paths, { reloadOpenCode: false })
+  assert.equal(same.status, 'up-to-date')
+  assert.deepEqual(same.targets, ['opencode'])
+  assert.equal(existsSync(paths.piSettingsPath), false)
+
+  // Newer version v0.1.1 updates ONLY OpenCode (still leaves Pi untouched).
+  const upgraded = await updateInstalledAgentBridge('0.1.1', paths, { reloadOpenCode: false })
+  assert.equal(upgraded.status, 'updated')
+  assert.equal(upgraded.previousVersion, '0.1.0')
+  assert.equal(upgraded.currentVersion, '0.1.1')
+  assert.deepEqual(upgraded.targets, ['opencode'])
+  assert.equal(readVersionStamp(paths.runtimeDir)?.version, '0.1.1')
+  assert.equal(existsSync(paths.piSettingsPath), false)
+
+  // Now v0.1.1 is up-to-date again.
+  const afterUpgrade = await updateInstalledAgentBridge('0.1.1', paths, { reloadOpenCode: false })
+  assert.equal(afterUpgrade.status, 'up-to-date')
 })

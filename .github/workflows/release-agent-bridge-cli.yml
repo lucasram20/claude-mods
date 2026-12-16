@@ -169,20 +169,27 @@ jobs:
 
           > **Scope:** Installs **only** Agent Bridge (\`agy-acp\` and \`kiro-acp\`) for OpenCode and Pi. \`statusline\` and \`better-diff\` are not included.
 
-          ### Quick Install
+          ### Quick Install & Update
+
+          Re-running the command detects an existing OpenCode / Pi installation and updates it only when a newer version is available (skipping if already up to date).
 
           #### Windows (PowerShell)
           \`\`\`powershell
           irm https://raw.githubusercontent.com/lucasram20/claude-mods/main/agent-bridge/cli/install.ps1 | iex
           \`\`\`
 
-          #### macOS & Linux (bash / zsh)
+          #### macOS (bash / zsh)
+          \`\`\`bash
+          curl -fsSL https://raw.githubusercontent.com/lucasram20/claude-mods/main/agent-bridge/cli/install.sh | sh
+          \`\`\`
+
+          #### Linux (bash / zsh / sh)
           \`\`\`bash
           curl -fsSL https://raw.githubusercontent.com/lucasram20/claude-mods/main/agent-bridge/cli/install.sh | sh
           \`\`\`
 
           ### What's Included
-          - Interactive Ink TUI installer (\`agent-bridge\`) with safe config backups for OpenCode (\`opencode.json\`) and Pi (\`settings.json\`)
+          - Interactive Ink TUI installer (\`agent-bridge\`) with live step-by-step loader, automatic version/update detection, and safe config backups for OpenCode (\`opencode.json\`) and Pi (\`settings.json\`)
           - Native first-class \`agy-acp/*\` and \`kiro-acp/*\` model providers with per-model effort levels, native thinking/thought blocks, tool outputs, and token usage
           - Isolated Google Antigravity CLI profile (\`~/.agent-bridge/antigravity\`) that never touches your main terminal \`agy\` login
           - Reuses your existing \`kiro-cli\` login

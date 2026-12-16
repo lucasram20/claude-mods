@@ -2,20 +2,28 @@ import { useCallback, useEffect, useState } from 'react'
 import { Box, Text, useApp, useInput } from 'ink'
 import type { AgentBridge } from '../../core/bridge.ts'
 import type { KiroLoginFlow } from '../../core/providers/kiro.ts'
-import { createCliBridge, fetchAuthStatus, openAuthUrl, type BridgeAuthStatus } from './auth.ts'
+import type { ProviderStatus } from '../../core/types.ts'
+import { createCliBridge, openAuthUrl } from './auth.ts'
 import { SelectMenu, type SelectOption } from './components/SelectMenu.tsx'
 import { TextPrompt } from './components/TextPrompt.tsx'
 import {
+  compareSemver,
+  fetchLatestReleaseVersion,
   inspectEnvironment,
+  inspectHostConfigs,
   installAgentBridge,
+  readVersionStamp,
   resolveInstallerPaths,
   uninstallAgentBridge,
+  updateInstalledAgentBridge,
   type EnvironmentReport,
   type InstallTarget,
+  type ReleaseCheckResult,
 } from './installer.ts'
 
 type Screen =
-  | { id: 'loading'; label: string }
+  | { id: 'scanning' }
+  | { id: 'working'; label: string }
   | { id: 'menu' }
   | { id: 'install-select' }
   | { id: 'uninstall-select' }
@@ -24,29 +32,61 @@ type Screen =
   | { id: 'kiro-wait'; flow: KiroLoginFlow }
   | { id: 'result'; title: string; tone: 'success' | 'error' | 'info'; lines: string[] }
 
-function Spinner({ label }: { label: string }) {
-  const frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
+type CheckStepState = 'loading' | 'done' | 'warn'
+
+interface ScanSteps {
+  hosts: { state: CheckStepState; detail: string }
+  release: { state: CheckStepState; detail: string }
+  agy: { state: CheckStepState; detail: string }
+  kiro: { state: CheckStepState; detail: string }
+}
+
+const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
+
+function useSpinnerFrame(active: boolean): string {
   const [frame, setFrame] = useState(0)
   useEffect(() => {
-    const timer = setInterval(() => setFrame((n) => (n + 1) % frames.length), 80)
+    if (!active) return
+    const timer = setInterval(() => setFrame((n) => (n + 1) % SPINNER_FRAMES.length), 80)
     return () => clearInterval(timer)
-  }, [])
+  }, [active])
+  return SPINNER_FRAMES[frame] ?? '⠋'
+}
+
+function Spinner({ label }: { label: string }) {
+  const icon = useSpinnerFrame(true)
   return (
     <Text color="cyan">
-      {frames[frame]} {label}
+      {icon} {label}
     </Text>
   )
 }
 
-function StatusRow({
+function StepLoaderRow({
   label,
-  ok,
+  state,
   detail,
+  spinner,
 }: {
   label: string
-  ok: boolean
+  state: CheckStepState
   detail: string
+  spinner: string
 }) {
+  const icon = state === 'loading' ? spinner : state === 'done' ? '✓' : '!'
+  const color = state === 'loading' ? 'cyan' : state === 'done' ? 'green' : 'yellow'
+  return (
+    <Box flexDirection="row">
+      <Text color={color}>{icon} </Text>
+      <Box width={22}>
+        <Text bold>{label}</Text>
+      </Box>
+      <Text color={state === 'loading' ? 'gray' : 'white'}>{detail}</Text>
+    </Box>
+  )
+}
+
+function StatusRow({ label, ok, detail }: { label: string; ok: boolean; detail: string }) {
   return (
     <Box flexDirection="row">
       <Box width={22}>
@@ -67,16 +107,114 @@ export function App({ version }: AppProps) {
   const [paths] = useState(() => resolveInstallerPaths())
   const [bridge] = useState<AgentBridge>(() => createCliBridge(paths.antigravityProfileDir))
   const [env, setEnv] = useState<EnvironmentReport | undefined>()
-  const [auth, setAuth] = useState<BridgeAuthStatus | undefined>()
-  const [screen, setScreen] = useState<Screen>({ id: 'loading', label: 'Scanning OpenCode, Pi, Antigravity & Kiro...' })
+  const [release, setRelease] = useState<ReleaseCheckResult | undefined>()
+  const [agyStatus, setAgyStatus] = useState<ProviderStatus | undefined>()
+  const [kiroStatus, setKiroStatus] = useState<ProviderStatus | undefined>()
+  const [screen, setScreen] = useState<Screen>({ id: 'scanning' })
+  const [steps, setSteps] = useState<ScanSteps>(() => {
+    // Immediate synchronous config scan so frame 1 already shows detected OpenCode/Pi state.
+    const configs = inspectHostConfigs(paths)
+    const stamped = readVersionStamp(paths.runtimeDir)?.version ?? readVersionStamp(paths.bridgeHome)?.version
+    const hostList = [
+      ...(configs.opencodeConfig.installed ? ['OpenCode'] : []),
+      ...(configs.piConfig.installed ? ['Pi'] : []),
+    ]
+    return {
+      hosts: {
+        state: 'loading',
+        detail:
+          hostList.length > 0
+            ? `Detected ${hostList.join(' & ')}${stamped ? ` (v${stamped})` : ''} — checking CLI binaries...`
+            : 'Checking OpenCode & Pi CLIs...',
+      },
+      release: { state: 'loading', detail: 'Checking latest GitHub release...' },
+      agy: { state: 'loading', detail: 'Checking isolated Antigravity CLI profile...' },
+      kiro: { state: 'loading', detail: 'Checking installed Kiro CLI account...' },
+    }
+  })
+
+  const scanSpinner = useSpinnerFrame(screen.id === 'scanning')
 
   const refreshAll = useCallback(async () => {
-    setScreen({ id: 'loading', label: 'Scanning OpenCode, Pi, Antigravity & Kiro...' })
-    const [nextEnv, nextAuth] = await Promise.all([inspectEnvironment(paths), fetchAuthStatus(bridge)])
-    setEnv(nextEnv)
-    setAuth(nextAuth)
+    setScreen({ id: 'scanning' })
+    setSteps({
+      hosts: { state: 'loading', detail: 'Checking OpenCode & Pi configs and CLIs...' },
+      release: { state: 'loading', detail: 'Checking latest GitHub release...' },
+      agy: { state: 'loading', detail: 'Checking isolated Antigravity CLI profile...' },
+      kiro: { state: 'loading', detail: 'Checking installed Kiro CLI account...' },
+    })
+
+    const envPromise = inspectEnvironment(paths).then((nextEnv) => {
+      setEnv(nextEnv)
+      const installedHosts = [
+        ...(nextEnv.opencodeConfig.installed ? ['OpenCode'] : []),
+        ...(nextEnv.piConfig.installed ? ['Pi'] : []),
+      ]
+      setSteps((prev) => ({
+        ...prev,
+        hosts: {
+          state: 'done',
+          detail:
+            installedHosts.length > 0
+              ? `Installed in ${installedHosts.join(' & ')}${nextEnv.runtimeVersion ? ` (v${nextEnv.runtimeVersion})` : ''}`
+              : 'Not yet configured in OpenCode or Pi',
+        },
+      }))
+      return nextEnv
+    })
+
+    const releasePromise = fetchLatestReleaseVersion().then((nextRelease) => {
+      setRelease(nextRelease)
+      setSteps((prev) => ({
+        ...prev,
+        release: nextRelease.latestVersion
+          ? {
+              state: 'done',
+              detail:
+                compareSemver(nextRelease.latestVersion, version) > 0
+                  ? `Update available: v${version} -> v${nextRelease.latestVersion}`
+                  : `Latest release: v${nextRelease.latestVersion}`,
+            }
+          : { state: 'warn', detail: 'Offline / skipped release check' },
+      }))
+      return nextRelease
+    })
+
+    const agyPromise = bridge.antigravity.status().then((status) => {
+      setAgyStatus(status)
+      setSteps((prev) => ({
+        ...prev,
+        agy: {
+          state: status.installed ? 'done' : 'warn',
+          detail: !status.installed
+            ? 'Not installed'
+            : status.signedIn
+              ? `Signed in (isolated) · ${status.models?.length ?? 0} models`
+              : 'Installed · signed out (isolated)',
+        },
+      }))
+      return status
+    })
+
+    const kiroPromise = bridge.kiro.status().then((status) => {
+      setKiroStatus(status)
+      setSteps((prev) => ({
+        ...prev,
+        kiro: {
+          state: status.installed ? 'done' : 'warn',
+          detail: !status.installed
+            ? 'Not installed'
+            : status.signedIn
+              ? `Signed in (${status.account ?? 'kiro-cli'}) · ${status.models?.length ?? 0} models`
+              : 'Installed · signed out',
+        },
+      }))
+      return status
+    })
+
+    await Promise.all([envPromise, releasePromise, agyPromise, kiroPromise])
     setScreen({ id: 'menu' })
-  }, [bridge, paths])
+  }, [bridge, paths, version])
 
   useEffect(() => {
     void refreshAll()
@@ -90,19 +228,19 @@ export function App({ version }: AppProps) {
       if (screen.id === 'result' && (key.return || key.escape || input === ' ')) {
         void refreshAll()
       }
-      if (screen.id === 'menu' && (input === 'q' || (key.ctrl && input === 'c'))) {
+      if ((screen.id === 'menu' || screen.id === 'scanning') && (input === 'q' || (key.ctrl && input === 'c'))) {
         void bridge.closeAll().finally(() => exit())
       }
     },
-    { isActive: screen.id === 'result' || screen.id === 'menu' },
+    { isActive: screen.id === 'result' || screen.id === 'menu' || screen.id === 'scanning' },
   )
 
   const handleInstall = async (target: InstallTarget) => {
-    setScreen({ id: 'loading', label: `Installing Agent Bridge for ${target}...` })
+    setScreen({ id: 'working', label: `Installing Agent Bridge v${version} for ${target}...` })
     try {
-      const res = await installAgentBridge(target, paths)
+      const res = await installAgentBridge(target, paths, { version })
       const lines: string[] = [
-        `Runtime synced to: ${res.runtimeDir}`,
+        `Runtime v${version} synced to: ${res.runtimeDir}`,
         ...(res.opencode
           ? [
               `OpenCode plugin configured: ${res.opencode.configPath}`,
@@ -124,7 +262,7 @@ export function App({ version }: AppProps) {
         '  • In Pi: run /agy-login or /kiro-login, pick models in /model, and Shift+Tab for effort levels',
         '  • Disconnect anytime via /agy-logout, /kiro-logout, or this installer CLI',
       ]
-      setScreen({ id: 'result', title: 'Agent Bridge Installed', tone: 'success', lines })
+      setScreen({ id: 'result', title: `Agent Bridge v${version} Ready`, tone: 'success', lines })
     } catch (error) {
       setScreen({
         id: 'result',
@@ -135,8 +273,45 @@ export function App({ version }: AppProps) {
     }
   }
 
+  const handleSmartUpdate = async () => {
+    setScreen({ id: 'working', label: 'Checking installed OpenCode & Pi plugins...' })
+    try {
+      const outcome = await updateInstalledAgentBridge(version, paths)
+      if (outcome.status === 'not-installed') {
+        setScreen({ id: 'install-select' })
+        return
+      }
+      if (outcome.status === 'up-to-date') {
+        setScreen({
+          id: 'result',
+          title: 'Already Up to Date',
+          tone: 'success',
+          lines: [
+            `Agent Bridge v${outcome.currentVersion} is already installed for ${outcome.targets.join(' & ')}.`,
+            'No changes were needed.',
+          ],
+        })
+        return
+      }
+      const lines = [
+        `Updated Agent Bridge (${outcome.targets.join(' & ')}): ${outcome.previousVersion ? `v${outcome.previousVersion} -> ` : ''}v${outcome.currentVersion}`,
+        `Runtime: ${outcome.result?.runtimeDir ?? paths.runtimeDir}`,
+        ...(outcome.result?.opencode?.reloaded ? ['OpenCode reloaded automatically.'] : []),
+        ...(outcome.result?.warnings ?? []).map((w) => `Note: ${w}`),
+      ]
+      setScreen({ id: 'result', title: 'Agent Bridge Updated', tone: 'success', lines })
+    } catch (error) {
+      setScreen({
+        id: 'result',
+        title: 'Update Failed',
+        tone: 'error',
+        lines: [(error as Error).message],
+      })
+    }
+  }
+
   const handleUninstall = async (target: InstallTarget) => {
-    setScreen({ id: 'loading', label: `Removing Agent Bridge from ${target}...` })
+    setScreen({ id: 'working', label: `Removing Agent Bridge from ${target}...` })
     try {
       const res = await uninstallAgentBridge(target, paths, { removeRuntime: target === 'all' })
       const lines: string[] = []
@@ -170,7 +345,7 @@ export function App({ version }: AppProps) {
   }
 
   const startAgyLogin = async () => {
-    setScreen({ id: 'loading', label: 'Starting isolated Google Antigravity sign-in...' })
+    setScreen({ id: 'working', label: 'Starting isolated Google Antigravity sign-in...' })
     try {
       const status = await bridge.antigravity.status()
       if (!status.installed) {
@@ -217,7 +392,7 @@ export function App({ version }: AppProps) {
       setScreen({ id: 'menu' })
       return
     }
-    setScreen({ id: 'loading', label: 'Verifying authorization code & probing models...' })
+    setScreen({ id: 'working', label: 'Verifying authorization code & probing models...' })
     const res = await bridge.antigravity.loginSubmit(code)
     if (!res.ok) {
       setScreen({
@@ -242,7 +417,7 @@ export function App({ version }: AppProps) {
   }
 
   const startKiroLogin = async () => {
-    setScreen({ id: 'loading', label: 'Checking installed Kiro CLI account...' })
+    setScreen({ id: 'working', label: 'Checking installed Kiro CLI account...' })
     try {
       const status = await bridge.kiro.status()
       if (!status.installed) {
@@ -301,7 +476,7 @@ export function App({ version }: AppProps) {
 
   const handleDisconnect = async (which: 'agy' | 'kiro') => {
     setScreen({
-      id: 'loading',
+      id: 'working',
       label: which === 'agy' ? 'Disconnecting isolated Antigravity profile...' : 'Running `kiro-cli logout`...',
     })
     const res = which === 'agy' ? await bridge.antigravity.logout() : await bridge.kiro.logout()
@@ -324,74 +499,105 @@ export function App({ version }: AppProps) {
     })
   }
 
-  const agySummary = !auth?.antigravity.installed
-    ? 'not installed (https://antigravity.google/docs/install)'
-    : auth.antigravity.signedIn
-      ? `signed in (isolated) · ${auth.antigravity.models?.length ?? 0} models`
-      : `installed${auth.antigravity.version ? ` v${auth.antigravity.version}` : ''} · signed out (isolated)`
+  const installedAnyHost = Boolean(env?.opencodeConfig.installed || env?.piConfig.installed)
+  const runtimeVer = env?.runtimeVersion ?? env?.installedVersion
+  const runtimeOutdated = installedAnyHost && (!runtimeVer || compareSemver(runtimeVer, version) < 0)
+  const newerReleaseExists = Boolean(release?.latestVersion && compareSemver(release.latestVersion, version) > 0)
 
-  const kiroSummary = !auth?.kiro.installed
+  const agySummary = !agyStatus?.installed
+    ? 'not installed (https://antigravity.google/docs/install)'
+    : agyStatus.signedIn
+      ? `signed in (isolated) · ${agyStatus.models?.length ?? 0} models`
+      : `installed${agyStatus.version ? ` v${agyStatus.version}` : ''} · signed out (isolated)`
+
+  const kiroSummary = !kiroStatus?.installed
     ? 'not installed (https://kiro.dev/cli)'
-    : auth.kiro.signedIn
-      ? `signed in (${auth.kiro.account ?? 'kiro-cli'}) · ${auth.kiro.models?.length ?? 0} models`
-      : `installed${auth.kiro.version ? ` v${auth.kiro.version}` : ''} · signed out`
+    : kiroStatus.signedIn
+      ? `signed in (${kiroStatus.account ?? 'kiro-cli'}) · ${kiroStatus.models?.length ?? 0} models`
+      : `installed${kiroStatus.version ? ` v${kiroStatus.version}` : ''} · signed out`
 
   const menuOptions: SelectOption[] = [
+    ...(runtimeOutdated
+      ? [
+          {
+            label: `Update installed Agent Bridge (${runtimeVer ? `v${runtimeVer} -> ` : ''}v${version})`,
+            value: 'update',
+            hint: 'Updates already-configured OpenCode/Pi plugin(s) safely',
+          },
+        ]
+      : []),
     {
-      label: 'Install / Update Agent Bridge (OpenCode & Pi)',
+      label: installedAnyHost
+        ? `Install / Reconfigure Agent Bridge (v${version})`
+        : `Install Agent Bridge (OpenCode & Pi) — v${version}`,
       value: 'install',
-      hint: 'Configures agy-acp & kiro-acp providers safely with backups',
+      hint: installedAnyHost ? 'Choose OpenCode, Pi, or both' : 'Configures agy-acp & kiro-acp safely with backups',
     },
     {
       label: 'Sign in to Google Antigravity (Isolated Profile)',
       value: 'agy-login',
-      hint: auth?.antigravity.signedIn ? 'already signed in' : 'isolated from main agy CLI',
+      hint: agyStatus?.signedIn ? 'already signed in' : 'isolated from main agy CLI',
     },
     {
       label: 'Check / Sign in to Kiro CLI',
       value: 'kiro-login',
-      hint: auth?.kiro.signedIn ? 'uses installed kiro-cli' : 'device login flow',
+      hint: kiroStatus?.signedIn ? 'uses installed kiro-cli' : 'device login flow',
     },
     {
       label: 'Disconnect account (Antigravity / Kiro)',
       value: 'disconnect',
       hint: 'Sign out of isolated agy or kiro-cli',
-      disabled: !auth?.antigravity.signedIn && !auth?.kiro.signedIn,
+      disabled: !agyStatus?.signedIn && !kiroStatus?.signedIn,
     },
     {
       label: 'Uninstall Agent Bridge from OpenCode / Pi',
       value: 'uninstall',
       hint: 'Removes only Agent Bridge config entries',
     },
-    {
-      label: 'Refresh status',
-      value: 'refresh',
-    },
-    {
-      label: 'Exit',
-      value: 'exit',
-    },
+    { label: 'Refresh status', value: 'refresh' },
+    { label: 'Exit', value: 'exit' },
   ]
+
+  const completedSteps = [steps.hosts, steps.release, steps.agy, steps.kiro].filter((s) => s.state !== 'loading').length
 
   return (
     <Box flexDirection="column" padding={1}>
       <Box borderStyle="round" borderColor="cyan" paddingX={2} paddingY={0} flexDirection="column">
-        <Text bold color="cyan">
-          Agent Bridge Installer v{version}
-        </Text>
+        <Box flexDirection="row" justifyContent="space-between">
+          <Text bold color="cyan">
+            Agent Bridge Installer v{version}
+          </Text>
+          {newerReleaseExists ? (
+            <Text color="yellow">  ↑ v{release?.latestVersion} available (re-run install script)</Text>
+          ) : installedAnyHost && !runtimeOutdated && screen.id !== 'scanning' ? (
+            <Text color="green">  ✓ Up to date</Text>
+          ) : null}
+        </Box>
         <Text color="gray">
           Google Antigravity (isolated ACP) & Kiro (ACP v3) native model providers for OpenCode and Pi
         </Text>
       </Box>
 
-      {env ? (
+      {screen.id === 'scanning' ? (
+        <Box marginTop={1} flexDirection="column" borderStyle="single" borderColor="cyan" paddingX={1}>
+          <Text bold color="cyan">
+            Checking environment ({completedSteps}/4)...
+          </Text>
+          <Box marginTop={1} flexDirection="column">
+            <StepLoaderRow label="OpenCode & Pi" state={steps.hosts.state} detail={steps.hosts.detail} spinner={scanSpinner} />
+            <StepLoaderRow label="GitHub Release" state={steps.release.state} detail={steps.release.detail} spinner={scanSpinner} />
+            <StepLoaderRow label="Antigravity (agy)" state={steps.agy.state} detail={steps.agy.detail} spinner={scanSpinner} />
+            <StepLoaderRow label="Kiro (kiro-cli)" state={steps.kiro.state} detail={steps.kiro.detail} spinner={scanSpinner} />
+          </Box>
+        </Box>
+      ) : env ? (
         <Box marginTop={1} flexDirection="column" borderStyle="single" borderColor="gray" paddingX={1}>
           <StatusRow
             label="OpenCode"
             ok={env.opencodeConfig.installed}
             detail={
               env.opencodeConfig.installed
-                ? `configured${env.opencodeBin.version ? ` (v${env.opencodeBin.version})` : ''}`
+                ? `configured${env.opencodeBin.version ? ` (v${env.opencodeBin.version})` : ''}${runtimeVer ? ` · bridge v${runtimeVer}` : ''}`
                 : env.opencodeBin.installed
                   ? `CLI v${env.opencodeBin.version ?? '?'} detected · not configured`
                   : 'CLI not found on PATH'
@@ -402,19 +608,19 @@ export function App({ version }: AppProps) {
             ok={env.piConfig.installed}
             detail={
               env.piConfig.installed
-                ? `configured${env.piBin.version ? ` (v${env.piBin.version})` : ''}`
+                ? `configured${env.piBin.version ? ` (v${env.piBin.version})` : ''}${runtimeVer ? ` · bridge v${runtimeVer}` : ''}`
                 : env.piBin.installed
                   ? `CLI v${env.piBin.version ?? '?'} detected · not configured`
                   : 'CLI not found on PATH'
             }
           />
-          <StatusRow label="Antigravity (agy)" ok={Boolean(auth?.antigravity.signedIn)} detail={agySummary} />
-          <StatusRow label="Kiro (kiro-cli)" ok={Boolean(auth?.kiro.signedIn)} detail={kiroSummary} />
+          <StatusRow label="Antigravity (agy)" ok={Boolean(agyStatus?.signedIn)} detail={agySummary} />
+          <StatusRow label="Kiro (kiro-cli)" ok={Boolean(kiroStatus?.signedIn)} detail={kiroSummary} />
         </Box>
       ) : null}
 
       <Box marginTop={1} flexDirection="column">
-        {screen.id === 'loading' ? <Spinner label={screen.label} /> : null}
+        {screen.id === 'working' ? <Spinner label={screen.label} /> : null}
 
         {screen.id === 'menu' ? (
           <Box flexDirection="column">
@@ -423,7 +629,8 @@ export function App({ version }: AppProps) {
               <SelectMenu
                 options={menuOptions}
                 onSelect={(choice) => {
-                  if (choice === 'install') setScreen({ id: 'install-select' })
+                  if (choice === 'update') void handleSmartUpdate()
+                  else if (choice === 'install') setScreen({ id: 'install-select' })
                   else if (choice === 'uninstall') setScreen({ id: 'uninstall-select' })
                   else if (choice === 'disconnect') setScreen({ id: 'disconnect-select' })
                   else if (choice === 'agy-login') void startAgyLogin()
@@ -494,13 +701,13 @@ export function App({ version }: AppProps) {
                     label: 'Disconnect Google Antigravity (isolated profile)',
                     value: 'agy',
                     hint: 'Leaves main terminal agy untouched',
-                    disabled: !auth?.antigravity.signedIn,
+                    disabled: !agyStatus?.signedIn,
                   },
                   {
                     label: 'Disconnect Kiro (runs `kiro-cli logout`)',
                     value: 'kiro',
                     hint: 'Signs out of installed kiro-cli',
-                    disabled: !auth?.kiro.signedIn,
+                    disabled: !kiroStatus?.signedIn,
                   },
                   { label: '← Back', value: 'back' },
                 ]}
@@ -550,7 +757,12 @@ export function App({ version }: AppProps) {
         ) : null}
 
         {screen.id === 'result' ? (
-          <Box flexDirection="column" borderStyle="round" borderColor={screen.tone === 'error' ? 'red' : screen.tone === 'success' ? 'green' : 'cyan'} paddingX={1}>
+          <Box
+            flexDirection="column"
+            borderStyle="round"
+            borderColor={screen.tone === 'error' ? 'red' : screen.tone === 'success' ? 'green' : 'cyan'}
+            paddingX={1}
+          >
             <Text bold color={screen.tone === 'error' ? 'red' : screen.tone === 'success' ? 'green' : 'cyan'}>
               {screen.title}
             </Text>

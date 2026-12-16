@@ -18,11 +18,25 @@ export interface HostConfigState {
   registeredPath?: string
 }
 
+export interface VersionStamp {
+  version: string
+  tag?: string
+  installedAt?: string
+}
+
+export interface ReleaseCheckResult {
+  latestVersion?: string
+  latestTag?: string
+  error?: string
+}
+
 export interface EnvironmentReport {
   platform: NodeJS.Platform
   bridgeHome: string
   runtimeDir: string
   runtimeInstalled: boolean
+  installedVersion?: string
+  runtimeVersion?: string
   antigravityProfileDir: string
   opencodeBin: BinaryCheck
   piBin: BinaryCheck
@@ -30,6 +44,14 @@ export interface EnvironmentReport {
   kiroBin: BinaryCheck
   opencodeConfig: HostConfigState
   piConfig: HostConfigState
+}
+
+export interface UpdateCheckOutcome {
+  status: 'not-installed' | 'up-to-date' | 'updated'
+  previousVersion?: string
+  currentVersion: string
+  targets: ('opencode' | 'pi')[]
+  result?: InstallResult
 }
 
 export interface InstallResult {
@@ -227,6 +249,92 @@ export function inspectHostConfigs(paths: InstallerPaths): {
   }
 }
 
+const RELEASES_API_URL = 'https://api.github.com/repos/lucasram20/claude-mods/releases?per_page=30'
+const RELEASE_TAG_PREFIX = 'agent-bridge-v'
+
+/** Compares two semver strings (`a` vs `b`). Returns 1 if a > b, -1 if a < b, 0 if equal. */
+export function compareSemver(a: string | undefined, b: string | undefined): number {
+  const parse = (value: string | undefined): [number, number, number] => {
+    const clean = (value ?? '').replace(/^agent-bridge-v|^v/i, '').split('-')[0] ?? ''
+    const parts = clean.split('.').map((n) => Number.parseInt(n, 10))
+    return [
+      Number.isFinite(parts[0]) ? parts[0]! : 0,
+      Number.isFinite(parts[1]) ? parts[1]! : 0,
+      Number.isFinite(parts[2]) ? parts[2]! : 0,
+    ]
+  }
+  const left = parse(a)
+  const right = parse(b)
+  for (let i = 0; i < 3; i += 1) {
+    if (left[i]! > right[i]!) return 1
+    if (left[i]! < right[i]!) return -1
+  }
+  return 0
+}
+
+export function readVersionStamp(dir: string): VersionStamp | undefined {
+  const file = join(dir, 'version.json')
+  if (!existsSync(file)) return undefined
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<VersionStamp>
+    if (typeof parsed.version === 'string' && parsed.version.trim()) {
+      return {
+        version: parsed.version.trim(),
+        ...(typeof parsed.tag === 'string' ? { tag: parsed.tag } : {}),
+        ...(typeof parsed.installedAt === 'string' ? { installedAt: parsed.installedAt } : {}),
+      }
+    }
+  } catch {
+    // Ignore corrupt or missing stamp.
+  }
+  return undefined
+}
+
+export function writeVersionStamp(dir: string, version: string, tag?: string): void {
+  mkdirSync(dir, { recursive: true })
+  const stamp: VersionStamp = {
+    version,
+    tag: tag ?? `${RELEASE_TAG_PREFIX}${version}`,
+    installedAt: new Date().toISOString(),
+  }
+  writeFileSync(join(dir, 'version.json'), `${JSON.stringify(stamp, null, 2)}\n`, 'utf8')
+}
+
+export async function fetchLatestReleaseVersion(timeoutMs = 5_000): Promise<ReleaseCheckResult> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  timer.unref()
+  try {
+    const res = await fetch(RELEASES_API_URL, {
+      headers: {
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'agent-bridge-installer',
+      },
+      signal: controller.signal,
+    })
+    if (!res.ok) return { error: `GitHub API HTTP ${res.status}` }
+    const list = (await res.json()) as unknown
+    if (!Array.isArray(list)) return {}
+    const match = list.find(
+      (entry): entry is { tag_name: string; draft?: boolean } =>
+        Boolean(entry) &&
+        typeof entry === 'object' &&
+        (entry as { draft?: unknown }).draft !== true &&
+        typeof (entry as { tag_name?: unknown }).tag_name === 'string' &&
+        ((entry as { tag_name: string }).tag_name).startsWith(RELEASE_TAG_PREFIX),
+    )
+    if (!match) return {}
+    return {
+      latestTag: match.tag_name,
+      latestVersion: match.tag_name.slice(RELEASE_TAG_PREFIX.length),
+    }
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : String(error) }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 export async function inspectEnvironment(
   paths: InstallerPaths = resolveInstallerPaths(),
 ): Promise<EnvironmentReport> {
@@ -241,12 +349,16 @@ export async function inspectEnvironment(
     existsSync(join(paths.runtimeDir, 'core', 'bridge.ts')) &&
     existsSync(join(paths.runtimeDir, 'opencode', 'package.json')) &&
     existsSync(join(paths.runtimeDir, 'pi', 'package.json'))
+  const installedVersion = readVersionStamp(paths.bridgeHome)?.version
+  const runtimeVersion = readVersionStamp(paths.runtimeDir)?.version
 
   return {
     platform: process.platform,
     bridgeHome: paths.bridgeHome,
     runtimeDir: paths.runtimeDir,
     runtimeInstalled,
+    ...(installedVersion ? { installedVersion } : {}),
+    ...(runtimeVersion ? { runtimeVersion } : {}),
     antigravityProfileDir: paths.antigravityProfileDir,
     opencodeBin,
     piBin,
@@ -261,19 +373,23 @@ export async function inspectEnvironment(
  * Copies ONLY Agent Bridge's `core/`, `opencode/`, and `pi/` runtime folders into `runtimeDir`.
  * Statusline, better-diff, tests, and CLI files are intentionally excluded.
  */
-export function syncRuntimeFiles(sourceDir: string, runtimeDir: string): void {
+export function syncRuntimeFiles(sourceDir: string, runtimeDir: string, version?: string): void {
   const resolvedSource = resolve(sourceDir)
   const resolvedDest = resolve(runtimeDir)
-  if (resolvedSource === resolvedDest) return
-  mkdirSync(resolvedDest, { recursive: true })
-  for (const subdir of ['core', 'opencode', 'pi']) {
-    const src = join(resolvedSource, subdir)
-    const dst = join(resolvedDest, subdir)
-    if (!existsSync(src)) {
-      throw new Error(`Missing required Agent Bridge directory: ${src}`)
+  if (resolvedSource !== resolvedDest) {
+    mkdirSync(resolvedDest, { recursive: true })
+    for (const subdir of ['core', 'opencode', 'pi']) {
+      const src = join(resolvedSource, subdir)
+      const dst = join(resolvedDest, subdir)
+      if (!existsSync(src)) {
+        throw new Error(`Missing required Agent Bridge directory: ${src}`)
+      }
+      rmSync(dst, { recursive: true, force: true })
+      cpSync(src, dst, { recursive: true })
     }
-    rmSync(dst, { recursive: true, force: true })
-    cpSync(src, dst, { recursive: true })
+  }
+  if (version) {
+    writeVersionStamp(resolvedDest, version)
   }
 }
 
@@ -344,10 +460,13 @@ export function unpatchPiSettings(settingsPath: string): { configPath: string; r
 export async function installAgentBridge(
   target: InstallTarget,
   paths: InstallerPaths = resolveInstallerPaths(),
-  options: { reloadOpenCode?: boolean } = {},
+  options: { reloadOpenCode?: boolean; version?: string } = {},
 ): Promise<InstallResult> {
   const sourceDir = paths.runtimeSourceDir ?? resolveRuntimeSourceDir()
-  syncRuntimeFiles(sourceDir, paths.runtimeDir)
+  syncRuntimeFiles(sourceDir, paths.runtimeDir, options.version)
+  if (options.version) {
+    writeVersionStamp(paths.bridgeHome, options.version)
+  }
 
   const warnings: string[] = []
   let opencode: InstallResult['opencode']
@@ -410,5 +529,67 @@ export async function uninstallAgentBridge(
     ...(opencode ? { opencode } : {}),
     ...(pi ? { pi } : {}),
     runtimeRemoved,
+  }
+}
+
+/**
+ * Detects whether OpenCode and/or Pi already have Agent Bridge configured and updates ONLY the
+ * installed host(s) when `currentVersion` is newer than the installed runtime (or `force` is true).
+ * Returns `up-to-date` without modifying configs when already on the latest version.
+ */
+export async function updateInstalledAgentBridge(
+  currentVersion: string,
+  paths: InstallerPaths = resolveInstallerPaths(),
+  options: { force?: boolean; reloadOpenCode?: boolean } = {},
+): Promise<UpdateCheckOutcome> {
+  const { opencodeConfig, piConfig } = inspectHostConfigs(paths)
+  const targets: ('opencode' | 'pi')[] = []
+  if (opencodeConfig.installed) targets.push('opencode')
+  if (piConfig.installed) targets.push('pi')
+
+  if (targets.length === 0) {
+    return { status: 'not-installed', currentVersion, targets }
+  }
+
+  const runtimeExists =
+    existsSync(join(paths.runtimeDir, 'core', 'bridge.ts')) &&
+    existsSync(join(paths.runtimeDir, 'opencode', 'package.json')) &&
+    existsSync(join(paths.runtimeDir, 'pi', 'package.json'))
+  const previousVersion = readVersionStamp(paths.runtimeDir)?.version ?? readVersionStamp(paths.bridgeHome)?.version
+
+  const expectedOpenCodePath = normalizeConfigPath(resolve(join(paths.runtimeDir, 'opencode'))).toLowerCase()
+  const expectedPiPath = normalizeConfigPath(resolve(join(paths.runtimeDir, 'pi'))).toLowerCase()
+  const openCodeOnRuntime =
+    !opencodeConfig.installed ||
+    normalizeConfigPath(resolve(dirname(paths.opencodeConfigPath), opencodeConfig.registeredPath ?? '')).toLowerCase() ===
+      expectedOpenCodePath
+  const piOnRuntime =
+    !piConfig.installed ||
+    normalizeConfigPath(resolve(dirname(paths.piSettingsPath), piConfig.registeredPath ?? '')).toLowerCase() ===
+      expectedPiPath
+
+  const alreadyLatest =
+    !options.force &&
+    runtimeExists &&
+    openCodeOnRuntime &&
+    piOnRuntime &&
+    previousVersion !== undefined &&
+    compareSemver(previousVersion, currentVersion) >= 0
+
+  if (alreadyLatest) {
+    return { status: 'up-to-date', previousVersion, currentVersion, targets }
+  }
+
+  const target: InstallTarget = targets.length === 2 ? 'all' : targets[0]!
+  const result = await installAgentBridge(target, paths, {
+    reloadOpenCode: options.reloadOpenCode,
+    version: currentVersion,
+  })
+  return {
+    status: 'updated',
+    ...(previousVersion ? { previousVersion } : {}),
+    currentVersion,
+    targets,
+    result,
   }
 }

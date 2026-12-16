@@ -6,12 +6,13 @@ import {
   installAgentBridge,
   resolveInstallerPaths,
   uninstallAgentBridge,
+  updateInstalledAgentBridge,
   type InstallTarget,
 } from './installer.ts'
 
 declare const __AGENT_BRIDGE_CLI_VERSION__: string | undefined
 
-const VERSION = typeof __AGENT_BRIDGE_CLI_VERSION__ === 'string' ? __AGENT_BRIDGE_CLI_VERSION__ : '0.1.0'
+const VERSION = typeof __AGENT_BRIDGE_CLI_VERSION__ === 'string' ? __AGENT_BRIDGE_CLI_VERSION__ : '0.1.1'
 
 function printHelp(): void {
   process.stdout.write(
@@ -21,6 +22,7 @@ function printHelp(): void {
       'Usage:',
       '  agent-bridge                        Launch interactive Ink TUI installer',
       '  agent-bridge --install [target]     Install for all | opencode | pi (default: all)',
+      '  agent-bridge --update [--force]     Detect installed OpenCode/Pi plugin(s) & update only if newer',
       '  agent-bridge --uninstall [target]   Remove from all | opencode | pi (default: all)',
       '  agent-bridge --status [--json]      Print detected OpenCode, Pi, agy & kiro status',
       '  agent-bridge --version              Show CLI version',
@@ -65,7 +67,7 @@ async function main(): Promise<void> {
         process.stdout.write(
           [
             `Agent Bridge v${VERSION}`,
-            `  Runtime dir:  ${env.runtimeDir} (${env.runtimeInstalled ? 'present' : 'not installed'})`,
+            `  Runtime dir:  ${env.runtimeDir} (${env.runtimeInstalled ? `present${env.runtimeVersion ? ` · v${env.runtimeVersion}` : ''}` : 'not installed'})`,
             `  OpenCode:     ${env.opencodeConfig.installed ? 'configured' : 'not configured'} (${env.opencodeConfig.configPath})`,
             `  Pi:           ${env.piConfig.installed ? 'configured' : 'not configured'} (${env.piConfig.configPath})`,
             `  Antigravity:  ${!auth.antigravity.installed ? 'not installed' : auth.antigravity.signedIn ? `signed in (isolated · ${auth.antigravity.models?.length ?? 0} models)` : 'signed out (isolated)'}`,
@@ -80,11 +82,41 @@ async function main(): Promise<void> {
     return
   }
 
+  if (args.includes('--update')) {
+    const force = args.includes('--force')
+    const outcome = await updateInstalledAgentBridge(VERSION, paths, { force })
+    if (outcome.status === 'not-installed') {
+      process.stdout.write('Agent Bridge is not yet configured in OpenCode or Pi. Run `agent-bridge` or `agent-bridge --install`.\n')
+      return
+    }
+    if (outcome.status === 'up-to-date') {
+      process.stdout.write(
+        `Agent Bridge v${outcome.currentVersion} is already up to date for ${outcome.targets.join(' & ')}.\n`,
+      )
+      return
+    }
+    process.stdout.write(
+      `Updated Agent Bridge (${outcome.targets.join(' & ')}): ${outcome.previousVersion ? `v${outcome.previousVersion} -> ` : ''}v${outcome.currentVersion}\n`,
+    )
+    if (outcome.result?.opencode) {
+      process.stdout.write(
+        `  OpenCode: ${outcome.result.opencode.configPath}${outcome.result.opencode.reloaded ? ' (reloaded)' : ''}\n`,
+      )
+    }
+    if (outcome.result?.pi) {
+      process.stdout.write(`  Pi:       ${outcome.result.pi.configPath}\n`)
+    }
+    for (const warning of outcome.result?.warnings ?? []) {
+      process.stdout.write(`  Note:     ${warning}\n`)
+    }
+    return
+  }
+
   const installIdx = args.indexOf('--install')
   if (installIdx >= 0) {
     const target = parseTarget(args[installIdx + 1])
-    const res = await installAgentBridge(target, paths)
-    process.stdout.write(`Installed Agent Bridge (${target}) into ${res.runtimeDir}\n`)
+    const res = await installAgentBridge(target, paths, { version: VERSION })
+    process.stdout.write(`Installed Agent Bridge v${VERSION} (${target}) into ${res.runtimeDir}\n`)
     if (res.opencode) process.stdout.write(`  OpenCode: ${res.opencode.configPath}\n`)
     if (res.pi) process.stdout.write(`  Pi:       ${res.pi.configPath}\n`)
     for (const warning of res.warnings) process.stdout.write(`  Note:     ${warning}\n`)

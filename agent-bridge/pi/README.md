@@ -15,14 +15,16 @@ Installable Pi extension package (`pi/package.json`) that registers **Google Ant
 
 ## Install
 
-### Recommended: Interactive Ink CLI Installer
+### Recommended: Interactive Ink CLI Installer & Updater
+
+Re-running the same command detects your installed Agent Bridge version and updates Pi only when a newer release exists (or skips if already up to date):
 
 **Windows (PowerShell):**
 ```powershell
 irm https://raw.githubusercontent.com/lucasram20/claude-mods/main/agent-bridge/cli/install.ps1 | iex
 ```
 
-**macOS & Linux:**
+**macOS & Linux (bash / zsh):**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/lucasram20/claude-mods/main/agent-bridge/cli/install.sh | sh
 ```
