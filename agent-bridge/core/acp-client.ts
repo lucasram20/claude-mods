@@ -97,7 +97,10 @@ export function terminateChild(child: ChildProcessWithoutNullStreams, graceMs: n
     const forceTimer = setTimeout(() => {
       if (settled) return
       if (process.platform === 'win32' && child.pid !== undefined) {
-        const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' })
+        const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
+          stdio: 'ignore',
+          windowsHide: true,
+        })
         killer.once('error', () => undefined)
       } else {
         try {
@@ -128,6 +131,7 @@ export function startAcpClient(
       cwd: options.cwd,
       env: options.env,
       stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
     })
     child.stdin.on('error', () => undefined)
 

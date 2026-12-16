@@ -26,7 +26,7 @@ export function openInBrowser(url: string): Promise<void> {
       process.platform === 'win32'
         ? ['rundll32', 'url.dll,FileProtocolHandler', url]
         : [process.platform === 'darwin' ? 'open' : 'xdg-open', url]
-    const child = spawn(program, args, { stdio: 'ignore', detached: true })
+    const child = spawn(program, args, { stdio: 'ignore', detached: true, windowsHide: true })
     // Opening the browser is a convenience; callers still display the URL directly.
     child.once('error', () => resolve())
     child.once('spawn', () => {

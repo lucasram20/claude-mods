@@ -3,21 +3,31 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
+import type { LanguageModelV3, LanguageModelV3StreamPart } from '@ai-sdk/provider'
 import type { Plugin } from '@opencode/plugin'
-import { createOpenCodePlugin } from '../opencode/index.ts'
+import type { Plugin as TuiPlugin } from '@opencode/plugin/tui'
+import {
+  AGY_PROVIDER_ID,
+  AGY_SDK_PACKAGE,
+  createOpenCodePlugin,
+  KIRO_PROVIDER_ID,
+  KIRO_SDK_PACKAGE,
+} from '../opencode/index.ts'
+import { HEADER_REQUEST_KIND, HEADER_SESSION_ID } from '../opencode/language-model.ts'
+import { createOpenCodeTuiPlugin } from '../opencode/tui.ts'
 
 const FAKE_AGY = [process.execPath, join(import.meta.dirname, 'fixtures', 'fake-agy.mjs')] as const
 const FAKE_KIRO = [process.execPath, join(import.meta.dirname, 'fixtures', 'fake-kiro.mjs')] as const
 
-interface RegisteredTool {
-  name: string
-  options?: { namespace?: string }
-  execute: (input: unknown, ctx: Record<string, unknown>) => Promise<{ content: string }>
-}
-
-interface RegisteredCommand {
-  name: string
-  execute: (input: { sessionID: string; prompt: { text: string }; delivery: unknown }) => Promise<void>
+async function collectStream(stream: ReadableStream<LanguageModelV3StreamPart>): Promise<LanguageModelV3StreamPart[]> {
+  const parts: LanguageModelV3StreamPart[] = []
+  const reader = stream.getReader()
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    parts.push(value)
+  }
+  return parts
 }
 
 async function setupOpenCode(context: TestContext) {
@@ -28,29 +38,49 @@ async function setupOpenCode(context: TestContext) {
   mkdirSync(kiroStateDir, { recursive: true })
   mkdirSync(workspaceDir, { recursive: true })
 
-  const tools = new Map<string, RegisteredTool>()
-  const commands = new Map<string, RegisteredCommand>()
-  const syntheticMessages: string[] = []
+  const storageMap = new Map<string, unknown>()
+  let providerTransform: ((editor: { add: (entry: { info: { id: string; name: string }; models: { id: string }[] }) => void }) => void) | undefined
+  let providers: { info: { id: string; name: string }; models: { id: string }[] }[] = []
+  const sdkHooks: ((event: { package: string; sdk?: { languageModel: (id: string) => LanguageModelV3 } }) => void)[] = []
+  let rpcHandlers: Record<string, (input: unknown, ctx: unknown) => Promise<unknown>> = {}
   const assertedPermissions: Record<string, unknown>[] = []
-  const createdForms: { id: string; title: string; answer: Record<string, unknown> }[] = []
-  let nextFormChoice: Record<string, unknown> = { choice: 'opt_json' }
+
+  const runProviderTransform = () => {
+    providers = []
+    providerTransform?.({
+      add: (entry) => {
+        providers.push(entry)
+      },
+    })
+  }
 
   const ctx = {
     location: { directory: workspaceDir },
-    session: {
-      synthetic: async ({ text }: { sessionID: string; text: string }) => {
-        syntheticMessages.push(text)
+    storage: {
+      get: async (key: string) => storageMap.get(key),
+      set: async (key: string, value: unknown) => {
+        storageMap.set(key, value)
       },
+    },
+    provider: {
+      transform: async (fn: typeof providerTransform) => {
+        providerTransform = fn
+        runProviderTransform()
+      },
+      reload: async () => {
+        runProviderTransform()
+      },
+    },
+    aisdk: {
+      hook: async (name: string, fn: (event: Record<string, unknown>) => void) => {
+        if (name === 'sdk') sdkHooks.push(fn as never)
+      },
+    },
+    session: {
+      hook: async () => ({ dispose: async () => undefined }),
       form: {
-        create: async ({ title }: { sessionID: string; title: string; fields: unknown[] }) => {
-          const id = `form-${createdForms.length + 1}`
-          createdForms.push({ id, title, answer: { ...nextFormChoice } })
-          return { id }
-        },
-        get: async ({ formID }: { sessionID: string; formID: string }) => {
-          const form = createdForms.find((entry) => entry.id === formID)
-          return { state: { status: 'answered', answer: form?.answer ?? {} } }
-        },
+        create: async () => ({ id: 'form-1' }),
+        get: async () => ({ state: { status: 'answered', answer: { choice: 'opt_json' } } }),
         cancel: async () => undefined,
       },
     },
@@ -59,29 +89,16 @@ async function setupOpenCode(context: TestContext) {
         assertedPermissions.push(input)
       },
     },
-    command: {
-      transform: async (fn: (editor: { add: (cmd: RegisteredCommand) => void }) => void) => {
-        fn({
-          add: (cmd) => {
-            commands.set(cmd.name, cmd)
-          },
-        })
-      },
-    },
-    tool: {
-      transform: async (fn: (editor: { namespace: (ns: unknown) => void; add: (tool: RegisteredTool) => void }) => void) => {
-        fn({
-          namespace: () => undefined,
-          add: (tool) => {
-            const fullName = tool.options?.namespace ? `${tool.options.namespace}_${tool.name}` : tool.name
-            tools.set(fullName, tool)
-          },
-        })
+    rpc: {
+      register: async (_def: unknown, handlers: typeof rpcHandlers) => {
+        rpcHandlers = handlers
+        return { dispose: async () => undefined, events: { emit: async () => undefined } }
       },
     },
   } as unknown as Plugin.Context
 
   const plugin = createOpenCodePlugin({
+    autoProbe: false,
     antigravity: {
       command: FAKE_AGY,
       profileDir,
@@ -102,113 +119,141 @@ async function setupOpenCode(context: TestContext) {
     rmSync(root, { recursive: true, force: true })
   })
 
-  const makeToolCtx = () => ({
-    sessionID: 'oc-session-1',
-    agent: 'build',
-    messageID: 'msg-1',
-    id: 'call-1',
-    signal: new AbortController().signal,
-    progress: async () => undefined,
-  })
+  const getLanguageModel = (pkg: string, modelId: string): LanguageModelV3 => {
+    const evt: { package: string; sdk?: { languageModel: (id: string) => LanguageModelV3 } } = { package: pkg }
+    for (const hook of sdkHooks) hook(evt)
+    assert.ok(evt.sdk, `SDK hook did not provide languageModel for ${pkg}`)
+    return evt.sdk.languageModel(modelId)
+  }
 
   return {
-    tools,
-    commands,
-    syntheticMessages,
+    getProviders: () => providers,
+    getRpc: () => rpcHandlers,
+    getLanguageModel,
     assertedPermissions,
-    createdForms,
-    setNextFormAnswer: (answer: Record<string, unknown>) => {
-      nextFormChoice = answer
-    },
-    makeToolCtx,
   }
 }
 
-test('OpenCode plugin registers agy and kiro tools and slash commands', async (context) => {
-  const { tools, commands } = await setupOpenCode(context)
+test('OpenCode registers agy-acp and kiro-acp as first-class model providers and streams ACP turns natively', async (context) => {
+  const { getProviders, getRpc, getLanguageModel, assertedPermissions } = await setupOpenCode(context)
+  const rpc = getRpc()
 
-  assert.deepEqual([...commands.keys()].sort(), ['agy', 'agy-login', 'kiro', 'kiro-login'])
+  // Sign in to isolated Antigravity profile via RPC (triggers provider reload).
+  const agyStart = (await rpc.agyLoginStart!({}, {})) as { ok: boolean; url: string }
+  assert.equal(agyStart.ok, true)
+  assert.match(agyStart.url, /accounts\.google\.com/)
+  const agyDone = (await rpc.agyLoginSubmit!({ code: 'fake-auth-code' }, {})) as { ok: boolean; modelsCount: number }
+  assert.equal(agyDone.ok, true)
+  assert.equal(agyDone.modelsCount, 3)
+
+  // Sign in to Kiro via RPC (triggers provider reload).
+  const kiroStart = (await rpc.kiroLoginStart!({}, {})) as { ok: boolean; userCode: string }
+  assert.equal(kiroStart.ok, true)
+  assert.equal(kiroStart.userCode, 'ABCD-EFGH')
+  const kiroDone = (await rpc.kiroLoginWait!({}, {})) as { ok: boolean; modelsCount: number }
+  assert.equal(kiroDone.ok, true)
+  assert.equal(kiroDone.modelsCount, 3)
+
   assert.deepEqual(
-    [...tools.keys()].sort(),
-    [
-      'agy_login_start',
-      'agy_login_submit',
-      'agy_run',
-      'agy_sessions',
-      'agy_status',
-      'kiro_login',
-      'kiro_run',
-      'kiro_sessions',
-      'kiro_status',
-    ],
+    getProviders()
+      .map((p) => p.info.id)
+      .sort(),
+    [AGY_PROVIDER_ID, KIRO_PROVIDER_ID],
   )
-})
 
-test('OpenCode plugin delegates agy and kiro tasks via tools and bridges permissions natively', async (context) => {
-  const { tools, assertedPermissions, createdForms, setNextFormAnswer, makeToolCtx } = await setupOpenCode(context)
-  const toolCtx = makeToolCtx()
-
-  // Sign in to isolated Antigravity profile via tools.
-  const start = JSON.parse((await tools.get('agy_login_start')!.execute({}, toolCtx)).content) as { url: string }
-  assert.match(start.url, /accounts\.google\.com/)
-  const done = JSON.parse((await tools.get('agy_login_submit')!.execute({ code: 'fake-auth-code' }, toolCtx)).content) as {
-    ok: boolean
-  }
-  assert.equal(done.ok, true)
-
-  // Normal supervised tool call routes through OpenCode's native `ctx.permission.assert`.
-  const execRun = JSON.parse(
-    (await tools.get('agy_run')!.execute({ prompt: '__ASK_EXEC__', model: 'gemini-4-carbon' }, toolCtx)).content,
-  ) as { text: string; sessionId: string }
+  // Stream a primary Antigravity turn using OpenCode's LanguageModelV3 interface.
+  const agyModel = getLanguageModel(AGY_SDK_PACKAGE, 'gemini-4-carbon')
+  const agyRes = await agyModel.doStream({
+    prompt: [{ role: 'user', content: [{ type: 'text', text: '__ASK_EXEC__' }] }],
+    headers: { [HEADER_SESSION_ID]: 'oc-thread-1', [HEADER_REQUEST_KIND]: 'primary' },
+    providerOptions: { [AGY_PROVIDER_ID]: { effort: 'xhigh' } },
+  })
+  const agyParts = await collectStream(agyRes.stream)
+  const agyText = agyParts
+    .filter((p): p is Extract<LanguageModelV3StreamPart, { type: 'text-delta' }> => p.type === 'text-delta')
+    .map((p) => p.delta)
+    .join('')
   assert.equal(assertedPermissions.length, 1)
-  assert.equal(assertedPermissions[0]?.action, 'antigravity.execute')
-  assert.match(execRun.text, /allow_once/)
+  assert.match(agyText, /agy\[gemini-4-carbon\/xhigh\/allow_once\]: __ASK_EXEC__/)
 
-  // Antigravity `interaction_` question uses an OpenCode choice form instead of `permission.assert`.
-  setNextFormAnswer({ choice: 'opt_yaml' })
-  const questionRun = JSON.parse(
-    (await tools.get('agy_run')!.execute({ prompt: '__ASK_QUESTION__', sessionId: execRun.sessionId }, toolCtx)).content,
-  ) as { text: string }
-  assert.equal(createdForms.length, 1)
-  assert.match(questionRun.text, /opt_yaml/)
-
-  // Sign in to Kiro and run a Kiro ACP v3 task.
-  await tools.get('kiro_login')!.execute({}, toolCtx)
-  await new Promise((resolve) => setTimeout(resolve, 120))
-  const kiroRun = JSON.parse(
-    (await tools.get('kiro_run')!.execute({ prompt: 'Inspect app', agent: 'reviewer', model: 'claude-sonnet-5.5' }, toolCtx)).content,
-  ) as { text: string }
-  assert.match(kiroRun.text, /agent=reviewer,model=claude-sonnet-5\.5/)
+  // Stream a primary Kiro ACP v3 turn with selected agent & effort.
+  await rpc.setKiroAgent!({ agent: 'reviewer' }, {})
+  const kiroModel = getLanguageModel(KIRO_SDK_PACKAGE, 'claude-sonnet-5.5')
+  const kiroRes = await kiroModel.doStream({
+    prompt: [{ role: 'user', content: [{ type: 'text', text: 'Check diff' }] }],
+    headers: { [HEADER_SESSION_ID]: 'oc-thread-1', [HEADER_REQUEST_KIND]: 'primary' },
+    providerOptions: { [KIRO_PROVIDER_ID]: { effort: 'max' } },
+  })
+  const kiroParts = await collectStream(kiroRes.stream)
+  const kiroText = kiroParts
+    .filter((p): p is Extract<LanguageModelV3StreamPart, { type: 'text-delta' }> => p.type === 'text-delta')
+    .map((p) => p.delta)
+    .join('')
+  assert.match(kiroText, /agent=reviewer,model=claude-sonnet-5\.5,effort=max,autopilot=off/)
 })
 
-test('OpenCode direct /agy and /kiro slash commands run without a host LLM turn and reuse warm sessions', async (context) => {
-  const { tools, commands, syntheticMessages, makeToolCtx } = await setupOpenCode(context)
-  const toolCtx = makeToolCtx()
+test('OpenCode TUI plugin runs native dialog.prompt for /agy-login and /kiro-login over RPC', async (context) => {
+  const { getRpc } = await setupOpenCode(context)
+  const serverRpc = getRpc()
 
-  await tools.get('agy_login_start')!.execute({}, toolCtx)
-  await tools.get('agy_login_submit')!.execute({ code: 'fake-auth-code' }, toolCtx)
+  const registeredCommands = new Map<string, () => void | Promise<void>>()
+  const toasts: { title?: string; message: string; variant?: string }[] = []
+  const promptCalls: { title: string; description?: string }[] = []
 
-  await commands.get('agy')!.execute({
-    sessionID: 'oc-s1',
-    prompt: { text: '/agy --model gemini-4-carbon hello direct' },
-    delivery: undefined,
-  })
-  for (let i = 0; i < 40 && syntheticMessages.length < 1; i += 1) {
+  const tuiCtx = {
+    location: undefined,
+    client: {
+      rpc: () =>
+        new Proxy(
+          {},
+          {
+            get: (_target, prop: string) => (input: unknown) => serverRpc[prop]!(input, {}),
+          },
+        ),
+    },
+    ui: {
+      toast: {
+        show: (opts: { title?: string; message: string; variant?: string }) => {
+          toasts.push(opts)
+        },
+      },
+      dialog: {
+        prompt: async (opts: { title: string; description?: string }) => {
+          promptCalls.push(opts)
+          return 'fake-auth-code'
+        },
+        confirm: async () => true,
+        alert: async () => undefined,
+        select: async () => undefined,
+      },
+    },
+    keymap: {
+      layer: (factory: () => { commands?: { slash?: { name: string }; run: () => void | Promise<void> }[] }) => {
+        for (const cmd of factory().commands ?? []) {
+          if (cmd.slash?.name) registeredCommands.set(cmd.slash.name, cmd.run)
+        }
+      },
+    },
+  } as unknown as TuiPlugin.Context
+
+  const tui = createOpenCodeTuiPlugin()
+  await tui.setup(tuiCtx)
+
+  assert.deepEqual([...registeredCommands.keys()].sort(), ['agent-bridge', 'agy-login', 'kiro-login'])
+
+  // Trigger /agy-login in TUI -> opens native dialog.prompt with URL and submits pasted code.
+  registeredCommands.get('agy-login')!()
+  for (let i = 0; i < 40 && !toasts.some((t) => /3 models added/.test(t.message)); i += 1) {
     await new Promise((resolve) => setTimeout(resolve, 25))
   }
-  assert.equal(syntheticMessages.length, 1)
-  assert.match(syntheticMessages[0] ?? '', /agy\[gemini-4-carbon\/high\/no-perm\]: hello direct/)
+  assert.equal(promptCalls.length, 1)
+  assert.match(promptCalls[0]?.description ?? '', /accounts\.google\.com/)
+  assert.ok(toasts.some((t) => t.variant === 'success' && /3 models added/.test(t.message)))
 
-  // Second /agy call automatically continues the same warm ACP session.
-  await commands.get('agy')!.execute({
-    sessionID: 'oc-s1',
-    prompt: { text: '/agy second turn' },
-    delivery: undefined,
-  })
-  for (let i = 0; i < 40 && syntheticMessages.length < 2; i += 1) {
+  // Trigger /kiro-login in TUI -> runs device flow and loads kiro-acp models.
+  registeredCommands.get('kiro-login')!()
+  for (let i = 0; i < 40 && !toasts.some((t) => /kiro-acp/.test(t.message)); i += 1) {
     await new Promise((resolve) => setTimeout(resolve, 25))
   }
-  assert.equal(syntheticMessages.length, 2)
-  assert.match(syntheticMessages[1] ?? '', /agy-1/)
-  assert.match(syntheticMessages[1] ?? '', /agy\[gemini-4-carbon\/high\/no-perm\]: second turn/)
+  assert.ok(toasts.some((t) => t.variant === 'success' && /kiro-acp/.test(t.message)))
 })

@@ -171,6 +171,7 @@ export function createAntigravity(options: AntigravityOptions): Antigravity {
       const child = spawn(program, [...prefix, ...agyArgs(options.profileDir), '--login'], {
         ...prepare(),
         stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
       })
       // A failed write must not throw from an unheard 'error' event.
       child.stdin.on('error', () => undefined)

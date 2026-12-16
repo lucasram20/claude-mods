@@ -1,18 +1,18 @@
 import { pickPermissionDecision } from '../core/permissions.ts'
 import type { AntigravityProvider } from '../core/providers/antigravity.ts'
 import type { KiroLoginOptions, KiroProvider } from '../core/providers/kiro.ts'
-import type { PermissionDecision, PermissionPrompt } from '../core/types.ts'
+import { PERMISSION_MODES, type PermissionDecision, type PermissionMode, type PermissionPrompt } from '../core/types.ts'
 import type { PiExtensionContext } from './types.ts'
 
 const STATUS_KEY = 'agent-bridge'
 
 export function createPiPermissionHandler(
-  ctx: PiExtensionContext,
+  ctx: PiExtensionContext | undefined,
   signal?: AbortSignal,
 ): (prompt: PermissionPrompt) => Promise<PermissionDecision> {
   return async (prompt) => {
     if (signal?.aborted) return { outcome: 'cancelled' }
-    if (!ctx.hasUI) {
+    if (!ctx || !ctx.hasUI) {
       // Non-interactive print/JSON modes cannot prompt the user; fail closed.
       return pickPermissionDecision('deny', prompt)
     }
@@ -63,6 +63,7 @@ export async function runPiAntigravityLogin(
   ctx: PiExtensionContext,
   showMessage: (text: string) => void,
   openUrl: (url: string) => Promise<void>,
+  onSignedIn?: () => Promise<number>,
 ): Promise<void> {
   const status = await antigravity.status()
   if (!status.installed) {
@@ -72,13 +73,14 @@ export async function runPiAntigravityLogin(
     return
   }
   if (status.signedIn) {
-    const message = `Already signed in to Google Antigravity (isolated profile: ${status.profileDir ?? 'default'}).`
+    const count = (await onSignedIn?.()) ?? status.models?.length ?? 0
+    const message = `Already signed in to Google Antigravity (isolated profile: ${status.profileDir ?? '~/.agent-bridge/antigravity'}) — ${count} models available in /model under agy-acp.`
     ctx.ui.notify(message, 'info')
     showMessage(message)
     return
   }
 
-  ctx.ui.setStatus(STATUS_KEY, 'Antigravity: starting sign-in...')
+  ctx.ui.setStatus(STATUS_KEY, 'Antigravity: starting isolated sign-in...')
   let url: string
   try {
     url = (await antigravity.loginStart()).url
@@ -92,20 +94,20 @@ export async function runPiAntigravityLogin(
 
   await openUrl(url).catch(() => undefined)
   showMessage(
-    `Google Antigravity sign-in (isolated profile):\nOpen this link in your browser if it did not open automatically:\n${url}`,
+    `Google Antigravity sign-in (isolated profile: ${status.profileDir ?? '~/.agent-bridge/antigravity'}):\nOpen this link in your browser if it did not open automatically:\n${url}`,
   )
 
   if (!ctx.hasUI) {
     ctx.ui.setStatus(STATUS_KEY, undefined)
-    showMessage('Interactive UI is unavailable. Run `agy_login_submit` with the authorization code.')
+    showMessage('Interactive Pi UI is unavailable. Run /agy-login in interactive TUI mode to paste the authorization code.')
     return
   }
 
-  ctx.ui.setStatus(STATUS_KEY, 'Antigravity: waiting for authorization code...')
+  ctx.ui.setStatus(STATUS_KEY, 'Antigravity: paste authorization code...')
   try {
     const code = await ctx.ui.input(
-      'Google Antigravity authorization code (isolated profile)',
-      'Paste the authorization code or redirect URL',
+      `Google Antigravity Sign-In (Isolated Profile)\nPaste authorization code or redirect URL from:\n${url}`,
+      'Paste Google authorization code here...',
       { signal: ctx.signal, blockedKind: 'question' },
     )
     if (!code || !code.trim()) {
@@ -114,10 +116,13 @@ export async function runPiAntigravityLogin(
       showMessage('Google Antigravity sign-in was cancelled.')
       return
     }
+    ctx.ui.setStatus(STATUS_KEY, 'Antigravity: completing sign-in & loading models...')
     const result = await antigravity.loginSubmit(code)
     if (result.ok) {
-      ctx.ui.notify('Signed in to Google Antigravity (isolated profile).', 'info')
-      showMessage('Signed in to Google Antigravity (isolated profile).')
+      const count = (await onSignedIn?.()) ?? 0
+      const message = `Signed in to Google Antigravity (isolated profile). ${count} models are now in /model under agy-acp.`
+      ctx.ui.notify(message, 'info')
+      showMessage(message)
     } else {
       const message = `Antigravity sign-in failed: ${result.error ?? 'agy did not say why.'} Run /agy-login to try again.`
       ctx.ui.notify(message, 'error')
@@ -134,6 +139,7 @@ export async function runPiKiroLogin(
   showMessage: (text: string) => void,
   openUrl: (url: string) => Promise<void>,
   options?: KiroLoginOptions,
+  onSignedIn?: () => Promise<number>,
 ): Promise<void> {
   const status = await kiro.status()
   if (!status.installed) {
@@ -143,7 +149,8 @@ export async function runPiKiroLogin(
     return
   }
   if (status.signedIn) {
-    const message = `Already signed in to Kiro${status.account ? ` (${status.account})` : ''}.`
+    const count = (await onSignedIn?.()) ?? status.models?.length ?? 0
+    const message = `Using installed kiro-cli account (${status.account ?? 'signed in'}) — ${count} models available in /model under kiro-acp.`
     ctx.ui.notify(message, 'info')
     showMessage(message)
     return
@@ -155,12 +162,28 @@ export async function runPiKiroLogin(
     if (flow.url) await openUrl(flow.url).catch(() => undefined)
     ctx.ui.notify(flow.instructions, 'info')
     showMessage(flow.instructions)
-    ctx.ui.setStatus(STATUS_KEY, 'Kiro: waiting for browser authorization...')
+    ctx.ui.setStatus(STATUS_KEY, flow.userCode ? `Kiro: enter code ${flow.userCode}` : 'Kiro: waiting for browser sign-in...')
+
+    if (ctx.hasUI) {
+      const proceed = await ctx.ui.confirm(
+        'Kiro CLI Sign-In',
+        `${flow.instructions}\n\nClick Confirm once you have authorized in the browser, or Cancel to abort.`,
+        { signal: ctx.signal, blockedKind: 'question' },
+      )
+      if (!proceed) {
+        await kiro.resetLogin()
+        ctx.ui.notify('Kiro sign-in cancelled.', 'warning')
+        showMessage('Kiro sign-in was cancelled.')
+        return
+      }
+    }
 
     const result = await flow.wait
     if (result.ok) {
-      ctx.ui.notify('Signed in to Kiro.', 'info')
-      showMessage('Signed in to Kiro.')
+      const count = (await onSignedIn?.()) ?? 0
+      const message = `Signed in to Kiro. ${count} models are now in /model under kiro-acp.`
+      ctx.ui.notify(message, 'info')
+      showMessage(message)
     } else {
       const message = `Kiro sign-in failed: ${result.error ?? 'kiro-cli did not say why.'} Run /kiro-login to try again.`
       ctx.ui.notify(message, 'error')
@@ -174,4 +197,78 @@ export async function runPiKiroLogin(
   } finally {
     ctx.ui.setStatus(STATUS_KEY, undefined)
   }
+}
+
+export interface PiControlPanelActions {
+  getSummary: () => Promise<{
+    agyLine: string
+    kiroLine: string
+    permissionMode: PermissionMode
+    kiroAgent: string
+    kiroAgents: readonly string[]
+    activeSessions: number
+  }>
+  agyLogin: () => Promise<void>
+  kiroLogin: () => Promise<void>
+  refresh: () => Promise<void>
+  setMode: (mode: PermissionMode) => Promise<void>
+  setKiroAgent: (agent: string) => Promise<void>
+  closeSessions: () => Promise<void>
+}
+
+export async function openPiControlPanel(
+  ctx: PiExtensionContext,
+  showMessage: (text: string) => void,
+  actions: PiControlPanelActions,
+): Promise<void> {
+  const summary = await actions.getSummary()
+  const statusText = [
+    `Antigravity (agy-acp): ${summary.agyLine}`,
+    `Kiro (kiro-acp): ${summary.kiroLine}`,
+    `Permission mode: ${summary.permissionMode} · Kiro agent: ${summary.kiroAgent} · Warm sessions: ${summary.activeSessions}`,
+  ].join('\n')
+
+  if (!ctx.hasUI) {
+    showMessage(statusText)
+    return
+  }
+
+  const options = [
+    `Antigravity: Sign in (isolated profile) — ${summary.agyLine}`,
+    `Kiro: Check / Sign in (kiro-cli) — ${summary.kiroLine}`,
+    'Refresh agy-acp & kiro-acp models in /model',
+    `Change permission mode (current: ${summary.permissionMode})`,
+    `Select Kiro agent (current: ${summary.kiroAgent})`,
+    `Close warm ACP sessions (${summary.activeSessions} active)`,
+  ]
+
+  const picked = await ctx.ui.select('Agent Bridge — Antigravity & Kiro ACP', options, {
+    signal: ctx.signal,
+    blockedKind: 'question',
+  })
+  if (!picked) return
+
+  if (picked === options[0]) return actions.agyLogin()
+  if (picked === options[1]) return actions.kiroLogin()
+  if (picked === options[2]) return actions.refresh()
+  if (picked === options[3]) {
+    const next = await ctx.ui.select('Select ACP Permission Mode', [...PERMISSION_MODES], {
+      signal: ctx.signal,
+      blockedKind: 'question',
+    })
+    if (next && (PERMISSION_MODES as readonly string[]).includes(next)) {
+      await actions.setMode(next as PermissionMode)
+    }
+    return
+  }
+  if (picked === options[4]) {
+    const agents = summary.kiroAgents.length > 0 ? [...summary.kiroAgents] : ['default']
+    const next = await ctx.ui.select('Select Kiro Agent', agents, {
+      signal: ctx.signal,
+      blockedKind: 'question',
+    })
+    if (next) await actions.setKiroAgent(next === 'default' ? '' : next)
+    return
+  }
+  if (picked === options[5]) return actions.closeSessions()
 }

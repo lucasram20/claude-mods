@@ -104,7 +104,7 @@ function runCliCollect(
   timeoutMs: number,
 ): Promise<CliOutput> {
   return new Promise((resolve, reject) => {
-    const child = spawn(program, args, { env, stdio: ['ignore', 'pipe', 'pipe'] })
+    const child = spawn(program, args, { env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
     let stdout = ''
     let stderr = ''
     let done = false
@@ -458,7 +458,7 @@ export function createKiroProvider(options: KiroProviderOptions = {}): KiroProvi
       if (loginOptions.social) args.push('--social', loginOptions.social)
       if (loginOptions.license) args.push('--license', loginOptions.license)
 
-      const child = spawn(program, args, { env, stdio: ['pipe', 'pipe', 'pipe'] })
+      const child = spawn(program, args, { env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
       child.stdin.on('error', () => undefined)
       await new Promise<void>((resolve, reject) => {
         child.once('spawn', resolve)

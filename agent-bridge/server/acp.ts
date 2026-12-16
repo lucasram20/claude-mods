@@ -47,7 +47,7 @@ export function seconds(ms: number): string {
  */
 export function startAgent(program: string, args: readonly string[], options: { cwd: string; env: NodeJS.ProcessEnv }): Promise<Agent> {
   return new Promise((resolve, reject) => {
-    const child = spawn(program, args, { cwd: options.cwd, env: options.env, stdio: ['pipe', 'pipe', 'pipe'] })
+    const child = spawn(program, args, { cwd: options.cwd, env: options.env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
     const waiting = new Map<number, Waiting>()
     let nextId = 1
 

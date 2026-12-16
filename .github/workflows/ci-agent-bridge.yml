@@ -45,12 +45,20 @@ jobs:
         working-directory: agent-bridge
         run: npm test
 
-      - name: Validate Pi package manifest
+      - name: Validate OpenCode and Pi package manifests
         working-directory: agent-bridge
         run: |
           node -e "
             const fs = require('node:fs');
             const path = require('node:path');
+            const oc = JSON.parse(fs.readFileSync('opencode/package.json', 'utf8'));
+            for (const key of ['.', './tui']) {
+              const entry = oc.exports?.[key];
+              if (typeof entry !== 'string') throw new Error('opencode/package.json missing export: ' + key);
+              const target = path.resolve('opencode', entry);
+              if (!fs.existsSync(target)) throw new Error('Missing OpenCode plugin entry: ' + target);
+            }
+            console.log('Validated opencode/package.json:', oc.exports);
             const pkg = JSON.parse(fs.readFileSync('pi/package.json', 'utf8'));
             if (!Array.isArray(pkg.pi?.extensions) || pkg.pi.extensions.length === 0) {
               throw new Error('pi/package.json must declare pi.extensions');

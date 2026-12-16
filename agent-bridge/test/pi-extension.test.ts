@@ -3,14 +3,13 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
-import { createPiExtension } from '../pi/index.ts'
+import { createPiExtension, PI_AGY_PROVIDER, PI_KIRO_PROVIDER } from '../pi/index.ts'
 import type {
   PiCommandOptions,
   PiCustomMessage,
   PiExtensionAPI,
   PiExtensionContext,
-  PiToolDefinition,
-  PiToolResult,
+  PiProviderConfig,
 } from '../pi/types.ts'
 
 const FAKE_AGY = [process.execPath, join(import.meta.dirname, 'fixtures', 'fake-agy.mjs')] as const
@@ -21,25 +20,27 @@ function setupPi(context: TestContext) {
   const profileDir = join(root, 'agy-profile')
   const kiroStateDir = join(root, 'kiro-state')
   const workspaceDir = join(root, 'workspace')
+  const stateFile = join(root, 'pi-state.json')
   mkdirSync(kiroStateDir, { recursive: true })
   mkdirSync(workspaceDir, { recursive: true })
 
-  const tools = new Map<string, PiToolDefinition>()
+  const providers = new Map<string, PiProviderConfig>()
   const commands = new Map<string, PiCommandOptions>()
   const messages: { message: PiCustomMessage; triggerTurn?: boolean }[] = []
+  const startHandlers: ((event: { reason?: string }, ctx: PiExtensionContext) => Promise<void> | void)[] = []
   const shutdownHandlers: (() => Promise<void> | void)[] = []
   const notices: string[] = []
-  const statuses: (string | undefined)[] = []
   let selectChoice: (title: string, options: string[]) => string | undefined = (_title, options) => options[0]
   let inputAnswer: string | undefined = 'fake-auth-code'
 
   const api: PiExtensionAPI = {
-    on: (_event, handler) => {
-      shutdownHandlers.push(handler)
+    on: (event, handler) => {
+      if (event === 'session_start') startHandlers.push(handler as never)
+      else shutdownHandlers.push(handler as never)
       return () => undefined
     },
-    registerTool: (tool) => {
-      tools.set(tool.name, tool)
+    registerProvider: (name, config) => {
+      providers.set(name, config)
     },
     registerCommand: (name, options) => {
       commands.set(name, options)
@@ -50,6 +51,8 @@ function setupPi(context: TestContext) {
   }
 
   const register = createPiExtension({
+    autoProbe: false,
+    stateFile,
     antigravity: {
       command: FAKE_AGY,
       profileDir,
@@ -81,18 +84,16 @@ function setupPi(context: TestContext) {
       notify: (message) => {
         notices.push(message)
       },
-      setStatus: (_key, text) => {
-        statuses.push(text)
-      },
+      setStatus: () => undefined,
     },
   })
 
   return {
-    tools,
+    providers,
     commands,
     messages,
     notices,
-    statuses,
+    startHandlers,
     shutdownHandlers,
     makeCtx,
     setSelect: (fn: (title: string, options: string[]) => string | undefined) => {
@@ -104,112 +105,81 @@ function setupPi(context: TestContext) {
   }
 }
 
-test('Pi extension registers agy and kiro tools and commands with JSON Schema parameters', (context) => {
-  const { tools, commands } = setupPi(context)
+test('Pi extension registers agy-acp and kiro-acp as first-class model providers and native UI commands', (context) => {
+  const { providers, commands } = setupPi(context)
 
-  assert.deepEqual([...commands.keys()].sort(), ['agy', 'agy-login', 'kiro', 'kiro-login'])
-  assert.deepEqual(
-    [...tools.keys()].sort(),
-    [
-      'agy_login_start',
-      'agy_login_submit',
-      'agy_run',
-      'agy_sessions',
-      'agy_status',
-      'kiro_login',
-      'kiro_run',
-      'kiro_sessions',
-      'kiro_status',
-    ],
-  )
-  assert.equal(tools.get('agy_run')?.parameters.type, 'object')
-  assert.equal(tools.get('kiro_run')?.parameters.type, 'object')
+  assert.deepEqual([...providers.keys()].sort(), [PI_AGY_PROVIDER, PI_KIRO_PROVIDER])
+  assert.deepEqual([...commands.keys()].sort(), ['agent-bridge', 'agy', 'agy-login', 'kiro', 'kiro-login'])
 })
 
-test('Pi /agy-login and /kiro-login sign in interactively without triggering a host LLM turn', async (context) => {
-  const { commands, messages, tools, makeCtx } = setupPi(context)
+test('Pi /agy-login and /kiro-login populate /model catalogs and stream turns natively via streamSimple', async (context) => {
+  const { providers, commands, startHandlers, makeCtx, setSelect } = setupPi(context)
   const ctx = makeCtx(true)
+  for (const h of startHandlers) await h({ reason: 'startup' }, ctx)
 
   await commands.get('agy-login')!.handler('', ctx)
-  const agyStatus = JSON.parse((await tools.get('agy_status')!.execute('c1', {}, undefined, undefined, ctx)).content[0]!.text) as {
-    signedIn: boolean
-  }
-  assert.equal(agyStatus.signedIn, true)
+  const agyProvider = providers.get(PI_AGY_PROVIDER)!
+  assert.deepEqual(
+    agyProvider.models?.map((m) => m.id),
+    ['gemini-4-neon', 'gemini-4-carbon', 'claude-sonnet-5.5'],
+  )
 
   await commands.get('kiro-login')!.handler('', ctx)
-  const kiroStatus = JSON.parse((await tools.get('kiro_status')!.execute('c2', {}, undefined, undefined, ctx)).content[0]!.text) as {
-    signedIn: boolean
-    account: string
-  }
-  assert.equal(kiroStatus.signedIn, true)
-  assert.equal(kiroStatus.account, 'kiro-user@example.com')
-  assert.ok(messages.every((entry) => entry.triggerTurn === false))
-})
+  const kiroProvider = providers.get(PI_KIRO_PROVIDER)!
+  assert.deepEqual(
+    kiroProvider.models?.map((m) => m.id),
+    ['auto', 'claude-sonnet-5.5', 'claude-opus-5.5'],
+  )
 
-test('Pi tools stream progress, bridge ctx.ui permissions with session memory, and fail closed without UI', async (context) => {
-  const { commands, tools, makeCtx, setSelect } = setupPi(context)
-  const ctx = makeCtx(true)
-  await commands.get('agy-login')!.handler('', ctx)
-
+  // Stream an Antigravity turn through Pi's provider streamSimple with Shift+Tab reasoning effort + ctx.ui permission.
   let selectCalls = 0
   setSelect((_title, options) => {
     selectCalls += 1
-    // Pick "Allow for rest of session"
     return options.find((opt) => opt.startsWith('Allow for rest of session'))
   })
 
-  const updates: PiToolResult[] = []
-  const first = await tools.get('agy_run')!.execute(
-    'call-1',
-    { prompt: '__ASK_EXEC__', model: 'gemini-4-carbon' },
-    undefined,
-    (partial) => updates.push(partial),
-    ctx,
+  const agyStream = agyProvider.streamSimple!(
+    { id: 'gemini-4-carbon', api: PI_AGY_PROVIDER, provider: PI_AGY_PROVIDER },
+    { messages: [{ role: 'user', content: '__ASK_EXEC__' }] },
+    { reasoning: 'xhigh', sessionId: 'pi-s1' },
   )
-  const firstPayload = JSON.parse(first.content[0]!.text) as { sessionId: string; text: string }
+  const agyFinal = await agyStream.result()
   assert.equal(selectCalls, 1)
-  assert.match(firstPayload.text, /allow_once/)
-  assert.ok(updates.length >= 1)
+  assert.equal(agyFinal.stopReason, 'stop')
+  const agyText = agyFinal.content
+    .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+    .map((b) => b.text)
+    .join('')
+  assert.match(agyText, /agy\[gemini-4-carbon\/xhigh\/allow_once\]: __ASK_EXEC__/)
 
-  // Second call on the same session reuses the session approval without re-prompting.
-  const second = await tools.get('agy_run')!.execute(
-    'call-2',
-    { prompt: '__ASK_EXEC__', sessionId: firstPayload.sessionId },
-    undefined,
-    undefined,
-    ctx,
+  // Stream a Kiro ACP v3 turn through Pi's provider streamSimple.
+  const kiroStream = kiroProvider.streamSimple!(
+    { id: 'claude-sonnet-5.5', api: PI_KIRO_PROVIDER, provider: PI_KIRO_PROVIDER },
+    { messages: [{ role: 'user', content: 'Review changes' }] },
+    { reasoning: 'max', sessionId: 'pi-s1' },
   )
-  const secondPayload = JSON.parse(second.content[0]!.text) as { text: string }
-  assert.equal(selectCalls, 1)
-  assert.match(secondPayload.text, /allow_once/)
-
-  // Non-interactive mode (`hasUI: false`) denies supervised prompts cleanly without hanging.
-  const headless = await tools.get('agy_run')!.execute(
-    'call-3',
-    { prompt: '__ASK_EXEC__', permissionMode: 'supervised' },
-    undefined,
-    undefined,
-    makeCtx(false),
-  )
-  const headlessPayload = JSON.parse(headless.content[0]!.text) as { text: string }
-  assert.match(headlessPayload.text, /reject_once/)
+  const kiroFinal = await kiroStream.result()
+  assert.equal(kiroFinal.stopReason, 'stop')
+  const kiroText = kiroFinal.content
+    .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+    .map((b) => b.text)
+    .join('')
+  assert.match(kiroText, /model=claude-sonnet-5\.5,effort=max,autopilot=off/)
 })
 
-test('Pi direct /kiro command runs ACP v3 turns with triggerTurn: false and cleans up on session_shutdown', async (context) => {
-  const { commands, messages, tools, shutdownHandlers, makeCtx } = setupPi(context)
-  const ctx = makeCtx(true)
-  await commands.get('kiro-login')!.handler('', ctx)
-  messages.length = 0
+test('Pi built-in /login oauth flow works for isolated Antigravity without storing real tokens', async (context) => {
+  const { providers } = setupPi(context)
+  const agy = providers.get(PI_AGY_PROVIDER)!
 
-  await commands.get('kiro')!.handler('--agent reviewer --model claude-sonnet-5.5 --mode full-access audit code', ctx)
+  const authUrls: string[] = []
+  const creds = await agy.oauth!.login({
+    onAuth: ({ url }) => authUrls.push(url),
+    onDeviceCode: () => undefined,
+    onPrompt: async () => 'fake-auth-code',
+  })
 
-  assert.equal(messages.length, 1)
-  assert.equal(messages[0]?.triggerTurn, false)
-  assert.match(messages[0]?.message.content ?? '', /kiro\[agent=reviewer,model=claude-sonnet-5\.5,effort=high,autopilot=on/)
-
-  for (const handler of shutdownHandlers) await handler()
-  const after = JSON.parse((await tools.get('kiro_sessions')!.execute('c3', {}, undefined, undefined, ctx)).content[0]!.text) as {
-    sessions: unknown[]
-  }
-  assert.equal(after.sessions.length, 0)
+  assert.equal(authUrls.length, 1)
+  assert.match(authUrls[0] ?? '', /accounts\.google\.com/)
+  assert.equal(creds.access, 'agy-acp-isolated')
+  assert.equal(providers.get(PI_AGY_PROVIDER)?.models?.length, 3)
 })

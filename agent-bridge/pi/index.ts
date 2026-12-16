@@ -1,24 +1,73 @@
-import {
-  BRIDGE_VERSION,
-  createAgentBridge,
-  formatCommandHelp,
-  formatModels,
-  formatSessions,
-  formatStatus,
-  formatTurnResult,
-  parseBridgeCommand,
-  type AgentBridgeOptions,
-} from '../core/bridge.ts'
-import { openInBrowser } from '../core/profile.ts'
-import { isPermissionMode, PERMISSION_MODES, type PermissionMode, type ProviderId } from '../core/types.ts'
-import { createPiPermissionHandler, runPiAntigravityLogin, runPiKiroLogin } from './bridge-ui.ts'
-import type { PiExtensionAPI, PiExtensionContext, PiToolResult } from './types.ts'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { BRIDGE_VERSION, createAgentBridge, type AgentBridgeOptions } from '../core/bridge.ts'
+import { bridgeHomeDir, openInBrowser } from '../core/profile.ts'
+import { isPermissionMode, type ModelOption, type PermissionMode, type ProviderId, type ProviderStatus } from '../core/types.ts'
+import { createPiPermissionHandler, openPiControlPanel, runPiAntigravityLogin, runPiKiroLogin } from './bridge-ui.ts'
+import { extractLatestPiUserPrompt, PiEventWriter } from './stream.ts'
+import type {
+  PiExtensionAPI,
+  PiExtensionContext,
+  PiModelRef,
+  PiProviderModelConfig,
+  PiSimpleStreamOptions,
+  PiTranscriptContext,
+} from './types.ts'
+
+export const PI_AGY_PROVIDER = 'agy-acp'
+export const PI_KIRO_PROVIDER = 'kiro-acp'
 
 export interface PiBridgeExtensionOptions extends AgentBridgeOptions {
   openBrowser?: (url: string) => Promise<void>
+  /** Path to cached model catalog & preferences. Defaults to `~/.agent-bridge/pi-state.json`. */
+  stateFile?: string
+  /** Disable background startup probe (useful in deterministic unit tests). */
+  autoProbe?: boolean
 }
 
-const STATUS_KEY = 'agent-bridge'
+interface PersistedState {
+  antigravity: ModelOption[]
+  kiro: ModelOption[]
+  permissionMode: PermissionMode
+  kiroAgent?: string
+}
+
+function toPiModel(option: ModelOption, api: string): PiProviderModelConfig {
+  return {
+    id: option.id,
+    name: option.name || option.id,
+    api,
+    reasoning: Boolean(option.effortLevels && option.effortLevels.length > 0),
+    input: ['text'],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 200_000,
+    maxTokens: 32_000,
+  }
+}
+
+function loadState(file: string): PersistedState {
+  try {
+    if (!existsSync(file)) return { antigravity: [], kiro: [], permissionMode: 'supervised' }
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<PersistedState>
+    return {
+      antigravity: Array.isArray(parsed.antigravity) ? parsed.antigravity : [],
+      kiro: Array.isArray(parsed.kiro) ? parsed.kiro : [],
+      permissionMode: isPermissionMode(parsed.permissionMode) ? parsed.permissionMode : 'supervised',
+      ...(typeof parsed.kiroAgent === 'string' && parsed.kiroAgent ? { kiroAgent: parsed.kiroAgent } : {}),
+    }
+  } catch {
+    return { antigravity: [], kiro: [], permissionMode: 'supervised' }
+  }
+}
+
+function saveState(file: string, state: PersistedState): void {
+  try {
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, `${JSON.stringify(state, null, 2)}\n`, 'utf8')
+  } catch {
+    // Non-fatal: models still work in memory.
+  }
+}
 
 function parseKiroLoginArgs(raw: string): { social?: 'google' | 'github'; license?: 'free' | 'pro' } {
   const tokens = raw.trim().split(/\s+/).filter(Boolean)
@@ -38,14 +87,6 @@ function parseKiroLoginArgs(raw: string): { social?: 'google' | 'github'; licens
   return { ...(social ? { social } : {}), ...(license ? { license } : {}) }
 }
 
-function jsonResult(value: unknown, isError = false): PiToolResult {
-  return {
-    content: [{ type: 'text', text: JSON.stringify(value, null, 2) }],
-    details: value,
-    ...(isError ? { isError: true } : {}),
-  }
-}
-
 export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {}) {
   return function registerAgentBridge(pi: PiExtensionAPI): void {
     const bridge = createAgentBridge({
@@ -53,7 +94,12 @@ export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {
       ...extensionOptions,
     })
     const openUrl = extensionOptions.openBrowser ?? openInBrowser
-    const activeDirectSessions = new Map<ProviderId, string>()
+    const stateFile = extensionOptions.stateFile ?? join(bridgeHomeDir(), 'pi-state.json')
+    const state = loadState(stateFile)
+
+    let currentCtx: PiExtensionContext | undefined
+    const lastStatus: { antigravity?: ProviderStatus; kiro?: ProviderStatus } = {}
+    const boundSessions = new Map<string, string>()
 
     const showDirectMessage = (text: string, details?: unknown) => {
       pi.sendMessage(
@@ -67,298 +113,297 @@ export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {
       )
     }
 
-    const readMode = (value: unknown): PermissionMode | undefined =>
-      isPermissionMode(value) ? value : undefined
+    const runAcpStream = (
+      provider: ProviderId,
+      model: PiModelRef,
+      context: PiTranscriptContext,
+      options?: PiSimpleStreamOptions,
+    ) => {
+      const writer = new PiEventWriter(model)
+      const promptText = extractLatestPiUserPrompt(context)
+      if (!promptText) {
+        writer.fail(new Error('No user prompt provided.'))
+        return writer.stream
+      }
 
-    const runDirectCommand = async (provider: ProviderId, rawArgs: string, ctx: PiExtensionContext) => {
-      const parsed = parseBridgeCommand(rawArgs)
       const target = provider === 'antigravity' ? bridge.antigravity : bridge.kiro
+      const sessionKey = `${options?.sessionId ?? 'default'}:${provider}`
+      const existingSessionId = boundSessions.get(sessionKey)
+      const seenTools = new Set<string>()
+      const effort = options?.reasoning && options.reasoning !== 'off' ? options.reasoning : undefined
 
-      if (parsed.action === 'help') return showDirectMessage(formatCommandHelp(provider))
-      if (parsed.action === 'error') {
-        ctx.ui.notify(parsed.message, 'warning')
-        return showDirectMessage(`${parsed.message}\n\n${formatCommandHelp(provider)}`)
-      }
-      if (parsed.action === 'status') return showDirectMessage(formatStatus(await target.status()))
-      if (parsed.action === 'models') return showDirectMessage(formatModels(await target.status()))
-      if (parsed.action === 'sessions') return showDirectMessage(formatSessions(provider, target.listSessions()))
-      if (parsed.action === 'close') {
-        if (parsed.sessionId) {
-          const closed = await target.closeSession(parsed.sessionId)
-          if (activeDirectSessions.get(provider) === parsed.sessionId) activeDirectSessions.delete(provider)
-          return showDirectMessage(closed ? `Closed ${parsed.sessionId}.` : `No active session "${parsed.sessionId}".`)
-        }
-        await target.closeAll()
-        activeDirectSessions.delete(provider)
-        return showDirectMessage(`Closed all active ${provider} ACP sessions.`)
-      }
-
-      const reusedSessionId = parsed.freshSession ? undefined : (parsed.sessionId ?? activeDirectSessions.get(provider))
-      const label = provider === 'antigravity' ? 'Antigravity' : 'Kiro'
-      ctx.ui.setStatus(STATUS_KEY, `${label}: running ACP turn...`)
-
-      try {
-        const result = await target.runTurn({
-          prompt: parsed.prompt,
-          cwd: ctx.cwd || process.cwd(),
-          ...(reusedSessionId ? { sessionId: reusedSessionId } : {}),
-          ...(parsed.model ? { model: parsed.model } : {}),
-          ...(parsed.effort ? { effort: parsed.effort } : {}),
-          ...(parsed.agent ? { agent: parsed.agent } : {}),
-          ...(parsed.permissionMode ? { permissionMode: parsed.permissionMode } : {}),
-          signal: ctx.signal,
+      void target
+        .runTurn({
+          prompt: promptText,
+          cwd: currentCtx?.cwd || process.cwd(),
+          model: model.id,
+          ...(effort ? { effort } : {}),
+          ...(provider === 'kiro' && state.kiroAgent ? { agent: state.kiroAgent } : {}),
+          ...(existingSessionId ? { sessionId: existingSessionId } : {}),
+          permissionMode: state.permissionMode,
+          signal: options?.signal,
           onEvent: (event) => {
-            if (event.type === 'tool_call') {
-              ctx.ui.setStatus(STATUS_KEY, `${label}: ${event.title}`)
+            if (event.type === 'thought') {
+              writer.thinking(event.text)
+            } else if (event.type === 'tool_call') {
+              const key = `${event.toolCallId}:${event.status ?? ''}`
+              if (seenTools.has(key)) return
+              seenTools.add(key)
+              const suffix = event.status ? ` (${event.status})` : ''
+              writer.thinking(`\n[ACP tool] ${event.title}${suffix}\n`)
+            } else if (event.type === 'text') {
+              writer.text(event.text)
             }
           },
-          onPermission: createPiPermissionHandler(ctx, ctx.signal),
+          onPermission: createPiPermissionHandler(currentCtx, options?.signal),
         })
-        activeDirectSessions.set(provider, result.sessionId)
-        showDirectMessage(formatTurnResult(result), result)
-      } catch (error) {
-        if (reusedSessionId && activeDirectSessions.get(provider) === reusedSessionId) {
-          activeDirectSessions.delete(provider)
-        }
-        const message = `${label} ACP failed: ${(error as Error).message}`
-        ctx.ui.notify(message, 'error')
-        showDirectMessage(message)
-      } finally {
-        ctx.ui.setStatus(STATUS_KEY, undefined)
-      }
+        .then(
+          (result) => {
+            boundSessions.set(sessionKey, result.sessionId)
+            writer.done('stop')
+          },
+          (error: unknown) => {
+            if (existingSessionId && boundSessions.get(sessionKey) === existingSessionId) {
+              boundSessions.delete(sessionKey)
+            }
+            writer.fail(error, Boolean(options?.signal?.aborted))
+          },
+        )
+
+      return writer.stream
     }
 
-    // Direct slash commands (zero host-LLM turn)
-    pi.registerCommand('agy', {
-      description: 'Run or manage isolated Google Antigravity CLI ACP sessions directly',
-      handler: (args, ctx) => runDirectCommand('antigravity', args, ctx),
+    const registerAntigravityProvider = () => {
+      const models = state.antigravity.map((m) => toPiModel(m, PI_AGY_PROVIDER))
+      pi.registerProvider(PI_AGY_PROVIDER, {
+        name: 'Antigravity (ACP Isolated)',
+        baseUrl: 'acp://agy',
+        apiKey: 'acp-cli',
+        api: PI_AGY_PROVIDER,
+        models,
+        refreshModels: async () => {
+          const status = await bridge.antigravity.status()
+          lastStatus.antigravity = status
+          state.antigravity = status.signedIn && status.models ? [...status.models] : []
+          saveState(stateFile, state)
+          return state.antigravity.map((m) => toPiModel(m, PI_AGY_PROVIDER))
+        },
+        streamSimple: (model, context, options) => runAcpStream('antigravity', model, context, options),
+        oauth: {
+          name: 'Google Antigravity CLI (Isolated ACP Profile)',
+          isSubscription: true,
+          async login(callbacks) {
+            const status = await bridge.antigravity.status()
+            if (!status.installed) throw new Error(status.issue ?? 'agy CLI is not installed.')
+            if (!status.signedIn) {
+              const { url } = await bridge.antigravity.loginStart()
+              callbacks.onAuth({
+                url,
+                instructions: `Sign in with Google for the isolated profile (${status.profileDir ?? '~/.agent-bridge/antigravity'}), then paste the authorization code below.`,
+              })
+              const code = await callbacks.onPrompt({
+                message: 'Google Antigravity authorization code (or redirect URL)',
+                placeholder: 'Paste authorization code here...',
+              })
+              const submitted = await bridge.antigravity.loginSubmit(code)
+              if (!submitted.ok) throw new Error(submitted.error ?? 'Antigravity sign-in failed.')
+            }
+            await refreshCatalog(['antigravity'])
+            // Store only a non-secret marker in Pi; the real OAuth token stays inside agy's isolated profile.
+            return {
+              refresh: 'agy-acp-isolated',
+              access: 'agy-acp-isolated',
+              expires: Number.MAX_SAFE_INTEGER,
+            }
+          },
+          async refreshToken(credentials) {
+            return credentials
+          },
+          getApiKey: () => 'acp-cli',
+        },
+      })
+    }
+
+    const registerKiroProvider = () => {
+      const models = state.kiro.map((m) => toPiModel(m, PI_KIRO_PROVIDER))
+      pi.registerProvider(PI_KIRO_PROVIDER, {
+        name: 'Kiro (ACP v3)',
+        baseUrl: 'acp://kiro',
+        apiKey: 'acp-cli',
+        api: PI_KIRO_PROVIDER,
+        models,
+        refreshModels: async () => {
+          const status = await bridge.kiro.status()
+          lastStatus.kiro = status
+          state.kiro = status.signedIn && status.models ? [...status.models] : []
+          saveState(stateFile, state)
+          return state.kiro.map((m) => toPiModel(m, PI_KIRO_PROVIDER))
+        },
+        streamSimple: (model, context, options) => runAcpStream('kiro', model, context, options),
+        oauth: {
+          name: 'Kiro CLI (ACP v3)',
+          isSubscription: true,
+          async login(callbacks) {
+            const status = await bridge.kiro.status()
+            if (!status.installed) throw new Error(status.issue ?? 'kiro-cli is not installed.')
+            if (!status.signedIn) {
+              const flow = await bridge.kiro.loginStart()
+              if (flow.url && flow.userCode) {
+                callbacks.onDeviceCode({
+                  verificationUri: flow.url,
+                  userCode: flow.userCode,
+                  instructions: flow.instructions,
+                })
+              } else if (flow.url) {
+                callbacks.onAuth({ url: flow.url, instructions: flow.instructions })
+              }
+              const result = await flow.wait
+              if (!result.ok) throw new Error(result.error ?? 'Kiro sign-in failed.')
+            }
+            await refreshCatalog(['kiro'])
+            return {
+              refresh: 'kiro-acp-cli',
+              access: 'kiro-acp-cli',
+              expires: Number.MAX_SAFE_INTEGER,
+            }
+          },
+          async refreshToken(credentials) {
+            return credentials
+          },
+          getApiKey: () => 'acp-cli',
+        },
+      })
+    }
+
+    const refreshCatalog = async (providers: readonly ProviderId[] = ['antigravity', 'kiro']) => {
+      await Promise.all(
+        providers.map(async (provider) => {
+          if (provider === 'antigravity') {
+            const status = await bridge.antigravity.status()
+            lastStatus.antigravity = status
+            state.antigravity = status.signedIn && status.models ? [...status.models] : []
+            registerAntigravityProvider()
+          } else {
+            const status = await bridge.kiro.status()
+            lastStatus.kiro = status
+            state.kiro = status.signedIn && status.models ? [...status.models] : []
+            registerKiroProvider()
+          }
+        }),
+      )
+      saveState(stateFile, state)
+    }
+
+    // Register both first-class ACP model providers immediately so cached models show up in /model.
+    registerAntigravityProvider()
+    registerKiroProvider()
+
+    pi.on('session_start', (event, ctx) => {
+      currentCtx = ctx
+      if (event?.reason === 'new' || event?.reason === 'resume' || event?.reason === 'fork') {
+        boundSessions.clear()
+      }
+      if (extensionOptions.autoProbe !== false) {
+        void refreshCatalog().catch(() => undefined)
+      }
     })
+
+    // Native Pi UI slash commands (no subagent tools!)
+    const handleAgyLogin = (ctx: PiExtensionContext) => {
+      currentCtx = ctx
+      return runPiAntigravityLogin(bridge.antigravity, ctx, showDirectMessage, openUrl, async () => {
+        await refreshCatalog(['antigravity'])
+        return state.antigravity.length
+      })
+    }
+
+    const handleKiroLogin = (args: string, ctx: PiExtensionContext) => {
+      currentCtx = ctx
+      return runPiKiroLogin(bridge.kiro, ctx, showDirectMessage, openUrl, parseKiroLoginArgs(args), async () => {
+        await refreshCatalog(['kiro'])
+        return state.kiro.length
+      })
+    }
+
+    const handleControlPanel = (ctx: PiExtensionContext) => {
+      currentCtx = ctx
+      return openPiControlPanel(ctx, showDirectMessage, {
+        getSummary: async () => {
+          await refreshCatalog()
+          const agy = lastStatus.antigravity
+          const kiro = lastStatus.kiro
+          return {
+            agyLine: !agy?.installed
+              ? 'not installed'
+              : agy.signedIn
+                ? `signed in · ${state.antigravity.length} models`
+                : 'signed out (isolated)',
+            kiroLine: !kiro?.installed
+              ? 'not installed'
+              : kiro.signedIn
+                ? `signed in (${kiro.account ?? 'kiro-cli'}) · ${state.kiro.length} models`
+                : 'signed out',
+            permissionMode: state.permissionMode,
+            kiroAgent: state.kiroAgent ?? 'default',
+            kiroAgents: (kiro?.agents ?? []).map((a) => a.id),
+            activeSessions: bridge.antigravity.listSessions().length + bridge.kiro.listSessions().length,
+          }
+        },
+        agyLogin: () => handleAgyLogin(ctx),
+        kiroLogin: () => handleKiroLogin('', ctx),
+        refresh: async () => {
+          await refreshCatalog()
+          ctx.ui.notify(
+            `Refreshed models — agy-acp: ${state.antigravity.length}, kiro-acp: ${state.kiro.length}`,
+            'info',
+          )
+        },
+        setMode: async (mode) => {
+          state.permissionMode = mode
+          saveState(stateFile, state)
+          ctx.ui.notify(`ACP permission mode set to ${mode}.`, 'info')
+        },
+        setKiroAgent: async (agent) => {
+          state.kiroAgent = agent || undefined
+          saveState(stateFile, state)
+          ctx.ui.notify(`Kiro ACP agent set to ${state.kiroAgent ?? 'default'}.`, 'info')
+        },
+        closeSessions: async () => {
+          await bridge.closeAll()
+          boundSessions.clear()
+          ctx.ui.notify('Closed all warm Antigravity and Kiro ACP sessions.', 'info')
+        },
+      })
+    }
 
     pi.registerCommand('agy-login', {
-      description: 'Sign in to Google Antigravity in an isolated agent-bridge profile',
-      handler: (_args, ctx) => runPiAntigravityLogin(bridge.antigravity, ctx, showDirectMessage, openUrl),
-    })
-
-    pi.registerCommand('kiro', {
-      description: 'Run or manage Kiro CLI ACP v3 sessions directly',
-      handler: (args, ctx) => runDirectCommand('kiro', args, ctx),
+      description: 'Sign in to Google Antigravity CLI (isolated profile) and load agy-acp models',
+      handler: (_args, ctx) => handleAgyLogin(ctx),
     })
 
     pi.registerCommand('kiro-login', {
-      description: 'Sign in to Kiro CLI via device flow',
-      handler: (args, ctx) => runPiKiroLogin(bridge.kiro, ctx, showDirectMessage, openUrl, parseKiroLoginArgs(args)),
+      description: 'Check or sign in to Kiro CLI and load kiro-acp models',
+      handler: (args, ctx) => handleKiroLogin(args, ctx),
     })
 
-    // Host LLM subagent tools (JSON Schema validated natively by Pi's pi-schema)
-    const emptySchema = { type: 'object', properties: {}, additionalProperties: false }
-    const sessionsSchema = {
-      type: 'object',
-      properties: {
-        action: { type: 'string', enum: ['list', 'close', 'close_all'], description: 'Default: list' },
-        sessionId: { type: 'string', description: 'Session ID to close when action is "close"' },
-      },
-      additionalProperties: false,
-    }
-
-    pi.registerTool({
-      name: 'agy_status',
-      label: 'Antigravity status',
-      description: 'Checks the isolated Google Antigravity CLI profile, sign-in status, and available models.',
-      promptSnippet: 'Check isolated Antigravity CLI ACP status and available models',
-      parameters: emptySchema,
-      async execute() {
-        return jsonResult(await bridge.antigravity.status())
-      },
+    pi.registerCommand('agent-bridge', {
+      description: 'Open Antigravity & Kiro ACP control panel (sign-in, models, permissions)',
+      handler: (_args, ctx) => handleControlPanel(ctx),
     })
 
-    pi.registerTool({
-      name: 'agy_login_start',
-      label: 'Antigravity login start',
-      description: 'Starts isolated `agy acp --login` and returns the Google OAuth URL.',
-      parameters: emptySchema,
-      async execute() {
-        return jsonResult(await bridge.antigravity.loginStart())
-      },
+    pi.registerCommand('agy', {
+      description: 'Open Agent Bridge control panel for Antigravity & Kiro ACP',
+      handler: (_args, ctx) => handleControlPanel(ctx),
     })
 
-    pi.registerTool({
-      name: 'agy_login_submit',
-      label: 'Antigravity login submit',
-      description: 'Submits the one-time Google authorization code to the waiting isolated Antigravity sign-in.',
-      parameters: {
-        type: 'object',
-        properties: {
-          code: { type: 'string', description: 'Authorization code or redirect URL from the Google sign-in page' },
-        },
-        required: ['code'],
-        additionalProperties: false,
-      },
-      async execute(_toolCallId, params) {
-        return jsonResult(await bridge.antigravity.loginSubmit(String(params.code ?? '')))
-      },
-    })
-
-    pi.registerTool({
-      name: 'agy_run',
-      label: 'Antigravity ACP',
-      description:
-        'Delegates a whole coding task to the unmodified Google Antigravity CLI (`agy acp`) in its isolated profile. Pass sessionId to continue a warm ACP session.',
-      promptSnippet: 'Delegate a task to Google Antigravity CLI over ACP (isolated account)',
-      parameters: {
-        type: 'object',
-        properties: {
-          prompt: { type: 'string', description: 'Task to delegate to Antigravity ACP' },
-          sessionId: { type: 'string', description: 'Optional existing agy session ID to continue' },
-          model: { type: 'string', description: 'Antigravity model ID (see agy_status)' },
-          effort: { type: 'string', description: 'Thinking level if supported by the model' },
-          permissionMode: { type: 'string', enum: [...PERMISSION_MODES], description: 'Default: supervised' },
-          cwd: { type: 'string', description: 'Working directory (defaults to current project directory)' },
-        },
-        required: ['prompt'],
-        additionalProperties: false,
-      },
-      async execute(_toolCallId, params, signal, onUpdate, ctx) {
-        const mode = readMode(params.permissionMode)
-        const result = await bridge.antigravity.runTurn({
-          prompt: String(params.prompt ?? ''),
-          cwd: typeof params.cwd === 'string' && params.cwd.trim() ? params.cwd : ctx.cwd || process.cwd(),
-          ...(typeof params.sessionId === 'string' && params.sessionId ? { sessionId: params.sessionId } : {}),
-          ...(typeof params.model === 'string' && params.model ? { model: params.model } : {}),
-          ...(typeof params.effort === 'string' && params.effort ? { effort: params.effort } : {}),
-          ...(mode ? { permissionMode: mode } : {}),
-          signal,
-          onEvent: (event) => {
-            if (event.type === 'tool_call') {
-              onUpdate?.({
-                content: [{ type: 'text', text: `[Antigravity] ${event.title}${event.status ? ` (${event.status})` : ''}` }],
-                details: event,
-              })
-            }
-          },
-          onPermission: createPiPermissionHandler(ctx, signal),
-        })
-        return jsonResult(result)
-      },
-    })
-
-    pi.registerTool({
-      name: 'agy_sessions',
-      label: 'Antigravity sessions',
-      description: 'Lists or closes active warm Antigravity ACP sessions.',
-      parameters: sessionsSchema,
-      async execute(_toolCallId, params) {
-        if (params.action === 'close_all') {
-          await bridge.antigravity.closeAll()
-          return jsonResult({ closedAll: true })
-        }
-        if (params.action === 'close' && typeof params.sessionId === 'string') {
-          return jsonResult({ sessionId: params.sessionId, closed: await bridge.antigravity.closeSession(params.sessionId) })
-        }
-        return jsonResult({ sessions: bridge.antigravity.listSessions() })
-      },
-    })
-
-    pi.registerTool({
-      name: 'kiro_status',
-      label: 'Kiro status',
-      description: 'Checks Kiro CLI installation, sign-in account, available models, and Kiro agents.',
-      promptSnippet: 'Check Kiro CLI ACP v3 status, models, and agents',
-      parameters: emptySchema,
-      async execute() {
-        return jsonResult(await bridge.kiro.status())
-      },
-    })
-
-    pi.registerTool({
-      name: 'kiro_login',
-      label: 'Kiro login',
-      description: 'Starts `kiro-cli login --use-device-flow` and returns the verification link and device code.',
-      parameters: {
-        type: 'object',
-        properties: {
-          social: { type: 'string', enum: ['google', 'github'] },
-          license: { type: 'string', enum: ['free', 'pro'] },
-        },
-        additionalProperties: false,
-      },
-      async execute(_toolCallId, params) {
-        const flow = await bridge.kiro.loginStart({
-          ...(params.social === 'google' || params.social === 'github' ? { social: params.social } : {}),
-          ...(params.license === 'free' || params.license === 'pro' ? { license: params.license } : {}),
-        })
-        if (flow.url) await openUrl(flow.url).catch(() => undefined)
-        return jsonResult({
-          ...(flow.url ? { url: flow.url } : {}),
-          ...(flow.userCode ? { userCode: flow.userCode } : {}),
-          instructions: flow.instructions,
-        })
-      },
-    })
-
-    pi.registerTool({
-      name: 'kiro_run',
-      label: 'Kiro ACP',
-      description:
-        'Delegates a whole coding task to the unmodified Kiro CLI over ACP v3 (`--agent-engine=v3 --auth-method=cli`). Pass sessionId to continue a warm ACP session.',
-      promptSnippet: 'Delegate a task to Kiro CLI over ACP v3',
-      parameters: {
-        type: 'object',
-        properties: {
-          prompt: { type: 'string', description: 'Task to delegate to Kiro ACP v3' },
-          sessionId: { type: 'string', description: 'Optional existing kiro session ID to continue' },
-          model: { type: 'string', description: 'Kiro model ID (see kiro_status)' },
-          agent: { type: 'string', description: 'Kiro agent mode ID (see kiro_status)' },
-          effort: { type: 'string', description: 'Reasoning effort level if supported by the model' },
-          permissionMode: { type: 'string', enum: [...PERMISSION_MODES], description: 'Default: supervised' },
-          cwd: { type: 'string', description: 'Working directory (defaults to current project directory)' },
-        },
-        required: ['prompt'],
-        additionalProperties: false,
-      },
-      async execute(_toolCallId, params, signal, onUpdate, ctx) {
-        const mode = readMode(params.permissionMode)
-        const result = await bridge.kiro.runTurn({
-          prompt: String(params.prompt ?? ''),
-          cwd: typeof params.cwd === 'string' && params.cwd.trim() ? params.cwd : ctx.cwd || process.cwd(),
-          ...(typeof params.sessionId === 'string' && params.sessionId ? { sessionId: params.sessionId } : {}),
-          ...(typeof params.model === 'string' && params.model ? { model: params.model } : {}),
-          ...(typeof params.agent === 'string' && params.agent ? { agent: params.agent } : {}),
-          ...(typeof params.effort === 'string' && params.effort ? { effort: params.effort } : {}),
-          ...(mode ? { permissionMode: mode } : {}),
-          signal,
-          onEvent: (event) => {
-            if (event.type === 'tool_call') {
-              onUpdate?.({
-                content: [{ type: 'text', text: `[Kiro] ${event.title}${event.status ? ` (${event.status})` : ''}` }],
-                details: event,
-              })
-            }
-          },
-          onPermission: createPiPermissionHandler(ctx, signal),
-        })
-        return jsonResult(result)
-      },
-    })
-
-    pi.registerTool({
-      name: 'kiro_sessions',
-      label: 'Kiro sessions',
-      description: 'Lists or closes active warm Kiro ACP sessions.',
-      parameters: sessionsSchema,
-      async execute(_toolCallId, params) {
-        if (params.action === 'close_all') {
-          await bridge.kiro.closeAll()
-          return jsonResult({ closedAll: true })
-        }
-        if (params.action === 'close' && typeof params.sessionId === 'string') {
-          return jsonResult({ sessionId: params.sessionId, closed: await bridge.kiro.closeSession(params.sessionId) })
-        }
-        return jsonResult({ sessions: bridge.kiro.listSessions() })
-      },
+    pi.registerCommand('kiro', {
+      description: 'Open Agent Bridge control panel for Antigravity & Kiro ACP',
+      handler: (_args, ctx) => handleControlPanel(ctx),
     })
 
     // Ensure no orphan `agy` or `kiro-cli` processes survive Pi exit or reload.
     pi.on('session_shutdown', async () => {
+      boundSessions.clear()
       await bridge.closeAll()
     })
   }

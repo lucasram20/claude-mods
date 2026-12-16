@@ -346,6 +346,7 @@ export function createAntigravityProvider(options: AntigravityProviderOptions = 
       const child = spawn(program, [...prefix, ...buildAntigravityArgs(profileDir), '--login'], {
         ...prepareRun(profileDir),
         stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
       })
       child.stdin.on('error', () => undefined)
       await new Promise<void>((resolve, reject) => {

@@ -4,28 +4,28 @@
 [![Node](https://img.shields.io/badge/Node-%3E%3D22.18-339933?logo=node.js&logoColor=white)](https://nodejs.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](../LICENSE)
 
-Bridges **Google Antigravity CLI** (`agy acp`) and **Kiro CLI** (`kiro-cli acp --agent-engine=v3 --auth-method=cli`) into **OpenCode** and **Pi** using each vendor's own ACP interface, matching how [T3 Code](https://github.com/pingdotgg/t3code) runs them. The existing Claude Code MCP plugin lives cleanly alongside them in [`server/`](server/README.md).
+Brings **Google Antigravity CLI** (`agy acp`, isolated profile) and **Kiro CLI** (`kiro-cli acp --agent-engine=v3 --auth-method=cli`) directly into **OpenCode** and **Pi** as **first-class ACP model providers** (`agy-acp/*` and `kiro-acp/*`) with native CLI TUI dialogs — matching how [T3 Code](https://github.com/pingdotgg/t3code) runs each vendor's ACP runtime. The existing Claude Code MCP plugin lives alongside them in [`server/`](server/README.md).
 
-- **Antigravity (`agy acp`)** runs in an isolated profile (`~/.agent-bridge/antigravity`, or `$AGENT_BRIDGE_HOME/antigravity`) kept completely apart from your main terminal `agy` login.
-- **Kiro (`kiro-cli acp`)** uses your already-installed `kiro-cli` account via `--auth-method=cli` without reading or exporting its tokens.
-- Both OpenCode and Pi expose **LLM subagent tools** and **direct slash commands** (`/agy`, `/agy-login`, `/kiro`, `/kiro-login`).
+- **Not subagent tools**: pick `agy-acp/*` or `kiro-acp/*` directly in OpenCode's `/models` or Pi's `/model` picker and chat natively while the unmodified vendor ACP CLI handles execution.
+- **Antigravity (`agy acp`)** runs in its own isolated profile (`~/.agent-bridge/antigravity`, or `$AGENT_BRIDGE_HOME/antigravity`) kept completely apart from your main terminal `agy` login.
+- **Kiro (`kiro-cli acp`)** uses your already-installed `kiro-cli` login via `--auth-method=cli` without reading or exporting tokens.
 
 ## Host Guides
 
 | Host | Guide | Highlights |
 | --- | --- | --- |
-| **OpenCode v2** | [`opencode/README.md`](opencode/README.md) | `@opencode/plugin`, `agy_*` & `kiro_*` tools, `/agy` & `/kiro` commands, native `ctx.permission.assert` + forms |
-| **Pi v1.8** | [`pi/README.md`](pi/README.md) | Installable `pi/package.json`, tools + direct commands, `ctx.ui` prompts & status footer, `session_shutdown` cleanup |
+| **OpenCode v2** | [`opencode/README.md`](opencode/README.md) | `agy-acp` & `kiro-acp` providers in `/models`, AI SDK V3 ACP streaming, native `@opencode/plugin/tui` dialogs (`/agy-login`, `/kiro-login`, `/agent-bridge`) |
+| **Pi v1.8** | [`pi/README.md`](pi/README.md) | `agy-acp` & `kiro-acp` providers in `/model`, Shift+Tab effort, `/login` OAuth + native Pi TUI dialogs, `session_shutdown` cleanup |
 | **Claude Code** | [`server/README.md`](server/README.md) | Existing stdio MCP server + `/agy-login` slash command |
-| **Vendor Research** | [`RESEARCH.md`](RESEARCH.md) | Vendor ToS notes and T3 Code ACP protocol findings |
+| **Vendor Research** | [`RESEARCH.md`](RESEARCH.md) | Vendor terms and T3 Code ACP protocol findings |
 
 ## Structure
 
 ```text
 agent-bridge/
 ├── core/
-│   ├── acp-client.ts          # Bidirectional stdio JSON-RPC 2.0 ACP transport
-│   ├── bridge.ts              # Unified facade, slash-command parser & formatters
+│   ├── acp-client.ts          # Bidirectional stdio JSON-RPC 2.0 ACP transport (windowsHide)
+│   ├── bridge.ts              # Unified facade & formatters
 │   ├── permissions.ts         # 4-mode policy + workspace containment + Kiro/agy guards
 │   ├── profile.ts             # Isolated ~/.agent-bridge/antigravity + browser helper
 │   ├── session-runner.ts      # Warm ACP session pool, streaming & AbortSignal cancel
@@ -33,8 +33,8 @@ agent-bridge/
 │   └── providers/
 │       ├── antigravity.ts     # T3-aligned isolated `agy acp` provider
 │       └── kiro.ts            # T3-aligned `kiro-cli acp --agent-engine=v3 --auth-method=cli`
-├── opencode/                  # Dedicated OpenCode v2 plugin + guide
-├── pi/                        # Dedicated installable Pi package + guide
+├── opencode/                  # OpenCode v2 server provider + native TUI plugin (rpc.ts, tui.ts)
+├── pi/                        # Installable Pi v1.8 package (providers + stream + native UI)
 ├── server/                    # Existing Claude Code MCP plugin + guide
 ├── test/                      # Offline node:test suite + fake-agy.mjs / fake-kiro.mjs
 ├── package.json

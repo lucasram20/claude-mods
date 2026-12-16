@@ -24,35 +24,6 @@ export interface PiExtensionContext {
   signal: AbortSignal | undefined
 }
 
-export interface PiTextContent {
-  type: 'text'
-  text: string
-}
-
-export interface PiToolResult<TDetails = unknown> {
-  content: PiTextContent[]
-  details?: TDetails
-  isError?: boolean
-}
-
-export type PiToolUpdateCallback<TDetails = unknown> = (partial: PiToolResult<TDetails>) => void
-
-export interface PiToolDefinition {
-  name: string
-  label: string
-  description: string
-  promptSnippet?: string
-  promptGuidelines?: string[]
-  parameters: Record<string, unknown>
-  execute(
-    toolCallId: string,
-    params: Record<string, unknown>,
-    signal: AbortSignal | undefined,
-    onUpdate: PiToolUpdateCallback | undefined,
-    ctx: PiExtensionContext,
-  ): Promise<PiToolResult>
-}
-
 export interface PiCommandOptions {
   description?: string
   handler: (args: string, ctx: PiExtensionContext) => Promise<void> | void
@@ -65,10 +36,132 @@ export interface PiCustomMessage<T = unknown> {
   details?: T
 }
 
+export interface PiModelCost {
+  input: number
+  output: number
+  cacheRead: number
+  cacheWrite: number
+}
+
+export interface PiProviderModelConfig {
+  id: string
+  name: string
+  api?: string
+  baseUrl?: string
+  reasoning: boolean
+  input: ('text' | 'image')[]
+  cost: PiModelCost
+  contextWindow: number
+  maxTokens: number
+}
+
+export interface PiOAuthCredentials {
+  refresh: string
+  access: string
+  expires: number
+  [key: string]: unknown
+}
+
+export interface PiOAuthLoginCallbacks {
+  onAuth(info: { url: string; instructions?: string }): void
+  onDeviceCode(info: { verificationUri: string; userCode: string; expiresIn?: number; instructions?: string }): void
+  onPrompt(prompt: { message: string; placeholder?: string; allowEmpty?: boolean }): Promise<string>
+  onProgress?(message: string): void
+  signal?: AbortSignal
+}
+
+export interface PiTranscriptMessage {
+  role: string
+  content: unknown
+}
+
+export interface PiTranscriptContext {
+  systemPrompt?: string
+  messages: readonly PiTranscriptMessage[]
+}
+
+export interface PiSimpleStreamOptions {
+  signal?: AbortSignal
+  reasoning?: string
+  sessionId?: string
+  apiKey?: string
+}
+
+export interface PiUsage {
+  input: number
+  output: number
+  cacheRead: number
+  cacheWrite: number
+  totalTokens: number
+  cost: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number }
+}
+
+export type PiContentBlock =
+  | { type: 'text'; text: string }
+  | { type: 'thinking'; thinking: string }
+
+export interface PiAssistantMessage {
+  role: 'assistant'
+  content: PiContentBlock[]
+  api: string
+  provider: string
+  model: string
+  usage: PiUsage
+  stopReason: 'pending' | 'stop' | 'length' | 'toolUse' | 'error' | 'aborted'
+  errorMessage?: string
+  timestamp: number
+  durationMs?: number
+}
+
+export type PiAssistantMessageEvent =
+  | { type: 'start'; partial: PiAssistantMessage }
+  | { type: 'text_start'; contentIndex: number; partial: PiAssistantMessage }
+  | { type: 'text_delta'; contentIndex: number; delta: string; partial: PiAssistantMessage }
+  | { type: 'text_end'; contentIndex: number; content: string; partial: PiAssistantMessage }
+  | { type: 'thinking_start'; contentIndex: number; partial: PiAssistantMessage }
+  | { type: 'thinking_delta'; contentIndex: number; delta: string; partial: PiAssistantMessage }
+  | { type: 'thinking_end'; contentIndex: number; content: string; partial: PiAssistantMessage }
+  | { type: 'done'; reason: 'stop' | 'length' | 'toolUse'; message: PiAssistantMessage }
+  | { type: 'error'; reason: 'aborted' | 'error'; error: PiAssistantMessage }
+
+export interface PiAssistantMessageEventStream extends AsyncIterable<PiAssistantMessageEvent> {
+  push(event: PiAssistantMessageEvent): void
+  end(result?: PiAssistantMessage): void
+  result(): Promise<PiAssistantMessage>
+}
+
+export interface PiModelRef {
+  id: string
+  api: string
+  provider: string
+}
+
+export interface PiProviderConfig {
+  name?: string
+  baseUrl?: string
+  apiKey?: string
+  api?: string
+  models?: PiProviderModelConfig[]
+  refreshModels?: () => Promise<PiProviderModelConfig[]>
+  streamSimple?: (
+    model: PiModelRef,
+    context: PiTranscriptContext,
+    options?: PiSimpleStreamOptions,
+  ) => PiAssistantMessageEventStream
+  oauth?: {
+    name: string
+    isSubscription?: boolean
+    login(callbacks: PiOAuthLoginCallbacks): Promise<PiOAuthCredentials>
+    refreshToken(credentials: PiOAuthCredentials, signal: AbortSignal): Promise<PiOAuthCredentials>
+    getApiKey(credentials: PiOAuthCredentials): string
+  }
+}
+
 export interface PiExtensionAPI {
+  on(event: 'session_start', handler: (event: { reason?: string }, ctx: PiExtensionContext) => Promise<void> | void): () => void
   on(event: 'session_shutdown', handler: () => Promise<void> | void): () => void
-  registerTool(tool: PiToolDefinition): void
   registerCommand(name: string, options: PiCommandOptions): void
+  registerProvider(name: string, config: PiProviderConfig): void
   sendMessage<T = unknown>(
     message: PiCustomMessage<T>,
     options?: { triggerTurn?: boolean; deliverAs?: 'steer' | 'followUp' | 'nextTurn' },
