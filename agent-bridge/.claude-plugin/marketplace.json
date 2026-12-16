@@ -1,0 +1,5 @@
+{
+  "name": "agent-bridge",
+  "owner": { "name": "lucasram20" },
+  "plugins": [{ "name": "agent-bridge", "source": "./", "description": "Sign in to coding agents through their own CLIs" }]
+}

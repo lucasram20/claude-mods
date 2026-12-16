@@ -1,0 +1,72 @@
+name: CI / agent-bridge
+
+# Checks agent-bridge across GitHub-hosted runners:
+# - Typechecks core/, opencode/, pi/, server/ and test/
+# - Runs the full offline ACP test suite (isolated Antigravity CLI, Kiro CLI v3, OpenCode plugin, Pi extension, MCP server)
+# - Validates the Pi package manifest and the Claude Code plugin manifest
+on:
+  push:
+    branches: [main]
+    paths: [agent-bridge/**, .github/workflows/ci-agent-bridge.yml]
+  pull_request:
+    paths: [agent-bridge/**, .github/workflows/ci-agent-bridge.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install dev dependencies
+        working-directory: agent-bridge
+        run: npm ci
+
+      - name: Typecheck core, opencode, pi, server and tests
+        working-directory: agent-bridge
+        run: npm run typecheck
+
+      - name: Run offline ACP, OpenCode, Pi and MCP tests
+        working-directory: agent-bridge
+        run: npm test
+
+      - name: Validate Pi package manifest
+        working-directory: agent-bridge
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const pkg = JSON.parse(fs.readFileSync('pi/package.json', 'utf8'));
+            if (!Array.isArray(pkg.pi?.extensions) || pkg.pi.extensions.length === 0) {
+              throw new Error('pi/package.json must declare pi.extensions');
+            }
+            for (const entry of pkg.pi.extensions) {
+              const target = path.resolve('pi', entry);
+              if (!fs.existsSync(target)) throw new Error('Missing Pi extension entry: ' + target);
+            }
+            if (pkg.dependencies && Object.keys(pkg.dependencies).length > 0) {
+              throw new Error('pi/package.json must not declare runtime dependencies');
+            }
+            console.log('Validated pi/package.json:', pkg.pi.extensions);
+          "
+
+      - name: Install Claude Code
+        run: npm install -g @anthropic-ai/claude-code
+
+      - name: Validate the Claude Code plugin
+        run: claude plugin validate ./agent-bridge

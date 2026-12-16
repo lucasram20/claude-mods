@@ -1,0 +1,21 @@
+{
+  "name": "claude-mods-agent-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Claude Code plugin that signs in to Google Antigravity through its own CLI, in a profile separate from your terminal's agy login",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "typecheck": "tsc",
+    "test": "node --test \"test/**/*.test.ts\"",
+    "check": "npm run typecheck && npm test"
+  },
+  "devDependencies": {
+    "@opencode/plugin": "^2.5.1",
+    "@types/node": "^22.20.5",
+    "typescript": "^7.0.2"
+  }
+}

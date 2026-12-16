@@ -1,0 +1,8 @@
+{
+  "name": "agent-bridge",
+  "version": "0.1.0",
+  "description": "Sign in to Google Antigravity from Claude Code through its own CLI, in a profile kept separate from your terminal's agy login",
+  "mcpServers": {
+    "agent-bridge": { "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/server/main.ts"] }
+  }
+}

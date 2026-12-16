@@ -1,0 +1,561 @@
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { formatSeconds, readLines, startAcpClient, terminateChild, type AcpClient, type JsonRpcError } from '../acp-client.ts'
+import {
+  createSessionPool,
+  extractConfigOptions,
+  setSessionConfigOption,
+  type ManagedSession,
+} from '../session-runner.ts'
+import {
+  flattenSelectOptions,
+  type AcpConfigOption,
+  type AgentOption,
+  type ModelOption,
+  type PermissionMode,
+  type ProviderStatus,
+  type SessionSummary,
+  type TurnRequest,
+  type TurnResult,
+} from '../types.ts'
+
+/**
+ * Matches T3 Code's `packages/provider-kiro/src/server/acpSupport.ts`:
+ * V3 engine + `--auth-method=cli` keeps tokens inside Kiro CLI's credential store.
+ * Mode, model, effort and autopilot are configured per session via `session/set_config_option`.
+ */
+const KIRO_ACP_ARGS = ['acp', '--agent-engine=v3', '--auth-method=cli'] as const
+const KIRO_AGENT_CONFIG_ID = 'mode'
+const KIRO_MODEL_CONFIG_ID = 'model'
+const KIRO_EFFORT_CONFIG_ID = 'effortLevel'
+const KIRO_AUTOPILOT_CONFIG_ID = 'autopilot'
+
+const CLAUDE_EFFORT = ['low', 'medium', 'high', 'xhigh', 'max'] as const
+const CLAUDE_46_EFFORT = ['low', 'medium', 'high', 'max'] as const
+const GPT_56_EFFORT = ['none', ...CLAUDE_EFFORT] as const
+const KIMI_K3_EFFORT = ['low', 'high', 'max'] as const
+
+/** Known reasoning effort levels per Kiro model ID (copied from T3 Code's `packages/provider-kiro/src/server/status.ts`). */
+const KNOWN_EFFORT: Readonly<Record<string, { levels: readonly string[]; defaultLevel: string }>> = {
+  'claude-fable-5.1': { levels: CLAUDE_EFFORT, defaultLevel: 'high' },
+  'claude-opus-5.5': { levels: CLAUDE_EFFORT, defaultLevel: 'medium' },
+  'claude-opus-5': { levels: CLAUDE_EFFORT, defaultLevel: 'high' },
+  'claude-opus-4.8': { levels: CLAUDE_EFFORT, defaultLevel: 'high' },
+  'claude-opus-4.7': { levels: CLAUDE_EFFORT, defaultLevel: 'xhigh' },
+  'claude-opus-4.6': { levels: CLAUDE_46_EFFORT, defaultLevel: 'high' },
+  'claude-sonnet-5.5': { levels: CLAUDE_EFFORT, defaultLevel: 'high' },
+  'claude-sonnet-5': { levels: CLAUDE_EFFORT, defaultLevel: 'high' },
+  'claude-sonnet-4.6': { levels: CLAUDE_46_EFFORT, defaultLevel: 'high' },
+  'gpt-5.6-sol': { levels: GPT_56_EFFORT, defaultLevel: 'high' },
+  'gpt-5.6-terra': { levels: GPT_56_EFFORT, defaultLevel: 'high' },
+  'gpt-5.6-luna': { levels: GPT_56_EFFORT, defaultLevel: 'high' },
+  'kimi-k3': { levels: KIMI_K3_EFFORT, defaultLevel: 'max' },
+}
+
+const DEFAULT_WAITS = {
+  probe: 15_000,
+  reply: 30_000,
+  loginStart: 30_000,
+  loginFinish: 300_000,
+  prompt: 600_000,
+  idle: 15 * 60_000,
+}
+
+export interface KiroLoginOptions {
+  social?: 'google' | 'github'
+  license?: 'free' | 'pro'
+}
+
+export interface KiroLoginFlow {
+  url?: string
+  userCode?: string
+  instructions: string
+  wait: Promise<{ ok: boolean; error?: string }>
+}
+
+export interface KiroProviderOptions {
+  /** Override the `kiro-cli` binary (or `[node, script]` in tests). Default: `kiro-cli` from PATH. */
+  command?: string | readonly string[]
+  env?: NodeJS.ProcessEnv
+  clientInfo?: { name: string; version: string }
+  waits?: Partial<typeof DEFAULT_WAITS>
+}
+
+export interface KiroProvider {
+  readonly id: 'kiro'
+  status(): Promise<ProviderStatus>
+  loginStart(options?: KiroLoginOptions): Promise<KiroLoginFlow>
+  resetLogin(): Promise<void>
+  runTurn(request: TurnRequest): Promise<TurnResult>
+  listSessions(): SessionSummary[]
+  closeSession(sessionId: string): Promise<boolean>
+  closeAll(): Promise<void>
+}
+
+interface CliOutput {
+  code: number | null
+  stdout: string
+  stderr: string
+}
+
+function runCliCollect(
+  program: string,
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+): Promise<CliOutput> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(program, args, { env, stdio: ['ignore', 'pipe', 'pipe'] })
+    let stdout = ''
+    let stderr = ''
+    let done = false
+
+    child.stdout.setEncoding('utf8')
+    child.stderr.setEncoding('utf8')
+    child.stdout.on('data', (chunk: string) => {
+      stdout += chunk
+    })
+    child.stderr.on('data', (chunk: string) => {
+      stderr += chunk
+    })
+
+    const timer = setTimeout(() => {
+      if (done) return
+      done = true
+      try {
+        child.kill()
+      } catch {
+        // Ignore already-exited process.
+      }
+      reject(new Error(`${program} ${args[0] ?? ''} timed out after ${formatSeconds(timeoutMs)}`))
+    }, timeoutMs)
+    timer.unref()
+
+    child.once('error', (error: NodeJS.ErrnoException) => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      reject(error)
+    })
+    child.once('exit', (code) => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      resolve({ code, stdout, stderr })
+    })
+  })
+}
+
+function parseVersion(output: string): string | undefined {
+  const match = /\b(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/.exec(output)
+  return match?.[1]
+}
+
+/**
+ * Parses `kiro-cli whoami --format json`. Matches T3 Code's `kiroAuthFromWhoami`:
+ * only decodes the first line because Identity Center logins append a plain-text `Profile:` block.
+ */
+export function parseKiroWhoami(
+  output: CliOutput,
+  env: NodeJS.ProcessEnv,
+): { signedIn: boolean; account?: string; unknown?: boolean } {
+  if (output.code !== 0) {
+    if (output.stdout.includes('"account":null') || output.stderr.includes('"account":null')) {
+      return { signedIn: false }
+    }
+    return { signedIn: false, unknown: true }
+  }
+  const firstLine = output.stdout.trimStart().split(/\r?\n/, 1)[0]?.trim() ?? ''
+  let parsed: { accountType?: string | null; email?: string | null; provider?: string | null } | undefined
+  try {
+    parsed = JSON.parse(firstLine) as typeof parsed
+  } catch {
+    parsed = undefined
+  }
+  if (parsed?.accountType === 'ApiKey' || env.KIRO_API_KEY?.trim()) {
+    return { signedIn: true, account: 'Kiro API key' }
+  }
+  const label = parsed?.email?.trim() || parsed?.accountType?.trim() || 'Kiro account'
+  return { signedIn: true, account: label }
+}
+
+/** Parses `kiro-cli chat --list-models --format json`. */
+export function parseKiroModelList(stdout: string): { models: ModelOption[]; defaultModel?: string } {
+  let parsed:
+    | {
+        models?: { model_id?: string; model_name?: string; description?: string }[]
+        default_model?: string
+      }
+    | undefined
+  try {
+    parsed = JSON.parse(stdout.trim()) as typeof parsed
+  } catch {
+    return { models: [] }
+  }
+  const defaultModel = typeof parsed?.default_model === 'string' ? parsed.default_model : undefined
+  const models: ModelOption[] = []
+  for (const entry of parsed?.models ?? []) {
+    if (typeof entry.model_id !== 'string' || !entry.model_id.trim()) continue
+    const id = entry.model_id.trim()
+    const known = KNOWN_EFFORT[id]
+    models.push({
+      id,
+      name: entry.model_name?.trim() || id,
+      ...(entry.description?.trim() ? { description: entry.description.trim() } : {}),
+      ...(id === defaultModel ? { isDefault: true } : {}),
+      ...(known ? { effortLevels: known.levels, defaultEffort: known.defaultLevel } : {}),
+    })
+  }
+  return { models, ...(defaultModel ? { defaultModel } : {}) }
+}
+
+/** Parses Kiro's `_kiro/config/template` response for available agents (`mode` select option). */
+export function parseKiroAgents(template: unknown): { agents: AgentOption[]; defaultAgent?: string } {
+  const options = extractConfigOptions(template)
+  const mode = options.find((option) => option.id === KIRO_AGENT_CONFIG_ID && option.type === 'select')
+  const defaultAgent = typeof mode?.currentValue === 'string' ? mode.currentValue : undefined
+  const agents: AgentOption[] = flattenSelectOptions(mode).map((entry) => ({
+    id: entry.value.trim(),
+    name: entry.name.trim() || entry.value.trim(),
+    ...(entry.description?.trim() ? { description: entry.description.trim() } : {}),
+    ...(entry.value.trim() === defaultAgent ? { isDefault: true } : {}),
+  }))
+  return { agents: agents.filter((agent) => agent.id.length > 0), ...(defaultAgent ? { defaultAgent } : {}) }
+}
+
+/** Matches T3 Code's `kiroAutopilotValue`: autopilot is only `"on"` for unrestricted `full-access`. */
+export function kiroAutopilotForMode(mode: PermissionMode): 'on' | 'off' {
+  return mode === 'full-access' ? 'on' : 'off'
+}
+
+export function buildKiroAcpArgs(): string[] {
+  return [...KIRO_ACP_ARGS]
+}
+
+export function createKiroProvider(options: KiroProviderOptions = {}): KiroProvider {
+  const waits = { ...DEFAULT_WAITS, ...options.waits }
+  const env = options.env ?? process.env
+  const clientInfo = options.clientInfo ?? { name: 'claude-mods-agent-bridge', version: '0.2.0' }
+  const [program = 'kiro-cli', ...prefix] =
+    typeof options.command === 'string' ? [options.command] : (options.command ?? [])
+
+  let loginChild: ChildProcessWithoutNullStreams | undefined
+
+  const missingError = () =>
+    new Error(`\`${program}\` is not on PATH. Install the Kiro CLI from https://kiro.dev/cli, then try again.`)
+
+  const explainRpc = (error: JsonRpcError) => `kiro-cli answered "${error.message}" (code ${error.code}).`
+
+  const resetLogin = async (): Promise<void> => {
+    const current = loginChild
+    loginChild = undefined
+    if (current) await terminateChild(current)
+  }
+
+  const openAndInitialize = async (input: {
+    cwd: string
+    onNotification?: (method: string, params: unknown) => void
+    onRequest?: (method: string, params: unknown) => Promise<unknown>
+  }): Promise<{ client: AcpClient }> => {
+    const client = await startAcpClient(program, [...prefix, ...buildKiroAcpArgs()], {
+      cwd: input.cwd,
+      env,
+      onNotification: input.onNotification,
+      onRequest: input.onRequest,
+    })
+    const initialized = await client.request(
+      'initialize',
+      {
+        protocolVersion: 1,
+        // Opt into Kiro's v2 hooks so Kiro executes user hooks natively instead of forwarding `_kiro/hooks/*` requests.
+        clientCapabilities: {
+          fs: { readTextFile: false, writeTextFile: false },
+          terminal: false,
+          _meta: { kiro: { hooks: { enabled: true, v2: true } } },
+        },
+        clientInfo,
+      },
+      waits.reply,
+    )
+    if (initialized.error) {
+      await client.close()
+      throw new Error(explainRpc(initialized.error))
+    }
+    return { client }
+  }
+
+  const probeAgents = async (): Promise<{ agents: AgentOption[]; defaultAgent?: string }> => {
+    const { client } = await openAndInitialize({ cwd: process.cwd() })
+    try {
+      const reply = await client.request('_kiro/config/template', {}, waits.probe)
+      if (reply.error) return { agents: [] }
+      return parseKiroAgents(reply.result)
+    } finally {
+      await client.close()
+    }
+  }
+
+  const findOption = (optionsList: readonly AcpConfigOption[], id: string) =>
+    optionsList.find((option) => option.id === id)
+
+  const configureSession = async (session: ManagedSession, request: TurnRequest): Promise<void> => {
+    // Kiro requires agent (`mode`) BEFORE `model`, because changing the agent resets Kiro's selected model.
+    const modeOption = findOption(session.configOptions, KIRO_AGENT_CONFIG_ID)
+    const currentAgent = typeof modeOption?.currentValue === 'string' ? modeOption.currentValue : session.agent
+    if (request.agent && request.agent !== currentAgent) {
+      const listed = flattenSelectOptions(modeOption).map((entry) => entry.value)
+      if (listed.length > 0 && !listed.includes(request.agent)) {
+        throw new Error(`Kiro agent "${request.agent}" is unavailable. Available: ${listed.join(', ')}`)
+      }
+      await setSessionConfigOption(session, KIRO_AGENT_CONFIG_ID, request.agent, waits.reply)
+      session.agent = request.agent
+      // Changing agent may reset model; force re-checking requested model below.
+      session.model = undefined
+    } else if (!session.agent && currentAgent) {
+      session.agent = currentAgent
+    }
+
+    const modelOption = findOption(session.configOptions, KIRO_MODEL_CONFIG_ID)
+    const currentModel = typeof modelOption?.currentValue === 'string' ? modelOption.currentValue : session.model
+    if (request.model && request.model !== 'default' && request.model !== currentModel) {
+      const listed = flattenSelectOptions(modelOption).map((entry) => entry.value)
+      if (listed.length > 0 && !listed.includes(request.model)) {
+        throw new Error(`Kiro model "${request.model}" is unavailable. Available: ${listed.join(', ')}`)
+      }
+      await setSessionConfigOption(session, KIRO_MODEL_CONFIG_ID, request.model, waits.reply)
+      session.model = request.model
+    } else if (!session.model && currentModel) {
+      session.model = currentModel
+    }
+
+    const effortOption = findOption(session.configOptions, KIRO_EFFORT_CONFIG_ID)
+    if (request.effort && effortOption) {
+      const allowed = flattenSelectOptions(effortOption).map((entry) => entry.value)
+      if (allowed.length > 0 && !allowed.includes(request.effort)) {
+        throw new Error(
+          `Kiro effort "${request.effort}" is not supported by ${session.model ?? 'this model'}. Available: ${allowed.join(', ')}`,
+        )
+      }
+      if (effortOption.currentValue !== request.effort) {
+        await setSessionConfigOption(session, KIRO_EFFORT_CONFIG_ID, request.effort, waits.reply)
+      }
+      session.effort = request.effort
+    } else if (!session.effort && typeof effortOption?.currentValue === 'string') {
+      session.effort = effortOption.currentValue
+    }
+
+    // Kiro V3 sessions start with autopilot="on"; set it explicitly from our permission mode.
+    const desiredAutopilot = kiroAutopilotForMode(request.permissionMode ?? session.permissionMode)
+    const autopilotOption = findOption(session.configOptions, KIRO_AUTOPILOT_CONFIG_ID)
+    if (!autopilotOption || autopilotOption.currentValue !== desiredAutopilot) {
+      await setSessionConfigOption(session, KIRO_AUTOPILOT_CONFIG_ID, desiredAutopilot, waits.reply).catch(() => undefined)
+    }
+  }
+
+  const pool = createSessionPool({
+    provider: 'kiro',
+    prefix: 'kiro',
+    promptTimeoutMs: waits.prompt,
+    replyTimeoutMs: waits.reply,
+    idleTimeoutMs: waits.idle,
+    hooks: {
+      async openSession({ cwd, onNotification, onRequest }) {
+        const { client } = await openAndInitialize({ cwd, onNotification, onRequest })
+        try {
+          const created = await client.request('session/new', { cwd, mcpServers: [] }, waits.reply)
+          if (created.error) {
+            if (created.error.code === -32000) {
+              throw new Error('Kiro CLI is not signed in. Run `/kiro-login` or `kiro-cli login` first.')
+            }
+            throw new Error(explainRpc(created.error))
+          }
+          const result = created.result as { sessionId?: string } | undefined
+          if (typeof result?.sessionId !== 'string' || !result.sessionId) {
+            throw new Error('kiro-cli did not return a sessionId from session/new.')
+          }
+          return {
+            client,
+            nativeSessionId: result.sessionId,
+            configOptions: extractConfigOptions(created.result),
+          }
+        } catch (error) {
+          await client.close()
+          throw error
+        }
+      },
+      configureSession,
+    },
+  })
+
+  return {
+    id: 'kiro',
+    resetLogin,
+
+    async status(): Promise<ProviderStatus> {
+      const base: ProviderStatus = {
+        provider: 'kiro',
+        installed: true,
+        signedIn: false,
+      }
+
+      let version: string | undefined
+      try {
+        const versionOutput = await runCliCollect(program, [...prefix, '--version'], env, waits.probe)
+        version = parseVersion(`${versionOutput.stdout} ${versionOutput.stderr}`)
+        if (versionOutput.code !== 0) {
+          return { ...base, ...(version ? { version } : {}), issue: 'kiro-cli is installed but failed to run `--version`.' }
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+          return { ...base, installed: false, issue: missingError().message }
+        }
+        return { ...base, issue: (error as Error).message }
+      }
+
+      let auth: ReturnType<typeof parseKiroWhoami>
+      try {
+        const whoamiOutput = await runCliCollect(program, [...prefix, 'whoami', '--format', 'json'], env, waits.probe)
+        auth = parseKiroWhoami(whoamiOutput, env)
+      } catch (error) {
+        return { ...base, ...(version ? { version } : {}), issue: (error as Error).message }
+      }
+
+      if (!auth.signedIn) {
+        return {
+          ...base,
+          ...(version ? { version } : {}),
+          issue: auth.unknown
+            ? 'Could not confirm the Kiro sign-in. Run `kiro-cli whoami` or `/kiro-login`.'
+            : 'Kiro CLI is installed but not signed in. Run `/kiro-login` or `kiro-cli login`.',
+        }
+      }
+
+      // Signed-out `--list-models` triggers an interactive browser login, so only probe once `whoami` succeeds.
+      const emptyModels = (): { models: ModelOption[]; defaultModel?: string } => ({ models: [] })
+      const emptyAgents = (): { agents: AgentOption[]; defaultAgent?: string } => ({ agents: [] })
+      const [modelInfo, agentInfo] = await Promise.all([
+        runCliCollect(program, [...prefix, 'chat', '--list-models', '--format', 'json'], env, waits.probe)
+          .then((output) => (output.code === 0 ? parseKiroModelList(output.stdout) : emptyModels()))
+          .catch(emptyModels),
+        probeAgents().catch(emptyAgents),
+      ])
+
+      return {
+        provider: 'kiro',
+        installed: true,
+        ...(version ? { version } : {}),
+        signedIn: true,
+        ...(auth.account ? { account: auth.account } : {}),
+        ...(modelInfo.models.length > 0 ? { models: modelInfo.models } : {}),
+        ...(modelInfo.defaultModel ? { defaultModel: modelInfo.defaultModel } : {}),
+        ...(agentInfo.agents.length > 0 ? { agents: agentInfo.agents } : {}),
+        ...(agentInfo.defaultAgent ? { defaultAgent: agentInfo.defaultAgent } : {}),
+      }
+    },
+
+    async loginStart(loginOptions: KiroLoginOptions = {}): Promise<KiroLoginFlow> {
+      await resetLogin()
+      const args = [...prefix, 'login', '--use-device-flow']
+      if (loginOptions.social) args.push('--social', loginOptions.social)
+      if (loginOptions.license) args.push('--license', loginOptions.license)
+
+      const child = spawn(program, args, { env, stdio: ['pipe', 'pipe', 'pipe'] })
+      child.stdin.on('error', () => undefined)
+      await new Promise<void>((resolve, reject) => {
+        child.once('spawn', resolve)
+        child.once('error', (error: NodeJS.ErrnoException) => {
+          reject(error.code === 'ENOENT' ? missingError() : new Error(`${program} could not be started: ${error.message}`))
+        })
+      })
+      loginChild = child
+
+      const lines: string[] = []
+      let foundUrl: string | undefined
+      let foundCode: string | undefined
+      const exitPromise = new Promise<number | null>((resolve) => {
+        child.once('exit', (code) => {
+          if (loginChild === child) loginChild = undefined
+          resolve(code)
+        })
+      })
+
+      const parseLine = (line: string) => {
+        lines.push(line)
+        if (!foundUrl) {
+          const urlMatch = /https:\/\/[^\s)]+/.exec(line)?.[0]
+          if (urlMatch) foundUrl = urlMatch.replace(/[.,;]+$/, '')
+        }
+        if (!foundCode) {
+          const codeMatch =
+            /(?:code|enter)\s*[:=]\s*([A-Z0-9]{4,}(?:-[A-Z0-9]{4,})*)/i.exec(line)?.[1] ??
+            /\b([A-Z]{4}-[A-Z]{4})\b/.exec(line)?.[1]
+          if (codeMatch) foundCode = codeMatch
+        }
+      }
+
+      await new Promise<void>((resolve) => {
+        let settled = false
+        const done = () => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          resolve()
+        }
+        const timer = setTimeout(done, Math.min(3_000, waits.loginStart))
+        timer.unref()
+        const onLine = (line: string) => {
+          parseLine(line)
+          // Once we have the verification link (and either a device code or a short pause), return to show it.
+          if (foundUrl && foundCode) done()
+        }
+        readLines(child.stdout, onLine)
+        readLines(child.stderr, onLine)
+        child.once('exit', done)
+      })
+
+      const wait = (async (): Promise<{ ok: boolean; error?: string }> => {
+        let timer: NodeJS.Timeout | undefined
+        const expired = new Promise<'timeout'>((resolve) => {
+          timer = setTimeout(() => resolve('timeout'), waits.loginFinish)
+          timer.unref()
+        })
+        const outcome = await Promise.race([exitPromise, expired])
+        clearTimeout(timer)
+        if (outcome === 'timeout') {
+          await terminateChild(child)
+          return {
+            ok: false,
+            error: `kiro-cli login did not finish within ${Math.round(waits.loginFinish / 60_000)} minutes.`,
+          }
+        }
+        if (outcome === 0) return { ok: true }
+        const reason = lines.at(-1)
+        return {
+          ok: false,
+          error: reason ? `kiro-cli: ${reason}` : `kiro-cli login exited with code ${String(outcome)}.`,
+        }
+      })()
+
+      const instructions = foundUrl
+        ? foundCode
+          ? `Open ${foundUrl} and enter code ${foundCode} to finish signing in to Kiro.`
+          : `Open ${foundUrl} to finish signing in to Kiro.`
+        : lines.length > 0
+          ? lines.join('\n')
+          : 'Follow the Kiro sign-in prompt in your browser, or run `kiro-cli login` in a terminal.'
+
+      return {
+        ...(foundUrl ? { url: foundUrl } : {}),
+        ...(foundCode ? { userCode: foundCode } : {}),
+        instructions,
+        wait,
+      }
+    },
+
+    runTurn: pool.runTurn,
+    listSessions: pool.listSessions,
+    closeSession: pool.closeSession,
+    async closeAll() {
+      await Promise.all([resetLogin(), pool.closeAll()])
+    },
+  }
+}

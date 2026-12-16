@@ -1,0 +1,15 @@
+{
+  "name": "claude-mods-agent-bridge-pi",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Pi extension bridging Google Antigravity CLI (isolated ACP profile) and Kiro CLI (ACP v3)",
+  "license": "MIT",
+  "type": "module",
+  "keywords": ["pi-package"],
+  "pi": {
+    "extensions": ["./index.ts"]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  }
+}
