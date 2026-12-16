@@ -6,15 +6,16 @@ Personal mods for Claude Code. Each mod lives in its own folder and is self-cont
 | --- | --- | --- |
 | `statusline/` | Status line (TypeScript, dependency-free installer) | npm package `claude-mods-statusline`, released automatically |
 | `better-diff/` | Claude Code plugin (a `ui.render` hooks module) | Not published; installed from a clone |
+| `agent-bridge/` | ACP bridge for Google Antigravity (`agy acp`, isolated profile) and Kiro (`kiro-cli acp` v3) on OpenCode and Pi, plus the existing Claude Code MCP plugin | Not published; installed from a clone |
 
-A change belongs to one mod. Don't let `statusline/` and `better-diff/` import from each other.
+A change belongs to one mod. Don't let `statusline/`, `better-diff/` and `agent-bridge/` import from each other.
 
 ## Commits and releases (read this first)
 
 Every push to `main` that touches `statusline/` runs semantic-release, which reads **every commit since the last tag**, including ones about other mods. Only `feat`, `fix`, `perf`, `revert` and breaking changes release (see `statusline/.releaserc.json`).
 
 - Use [Conventional Commits](https://www.conventionalcommits.org): `type(scope): subject`.
-- **`better-diff` commits must never be `feat`, `fix` or `perf`.** Use `chore(better-diff):` or `docs(better-diff):`, otherwise the next statusline release picks them up as a statusline patch.
+- **`better-diff` and `agent-bridge` commits must never be `feat`, `fix` or `perf`.** Use `chore(<mod>):` or `docs(<mod>):`, otherwise the next statusline release picks them up as a statusline patch.
 - Statusline changes that should ship use `feat(statusline):` or `fix(statusline):`. Anything that shouldn't release uses `docs`, `ci`, `chore`, `test`, `refactor` or `style`.
 - Never put `!` or a `BREAKING CHANGE:` footer in a commit unless a minor statusline release is intended.
 - Don't edit `version` in `statusline/package.json`; the version lives in the git tag.
@@ -26,6 +27,7 @@ Every push to `main` that touches `statusline/` runs semantic-release, which rea
 - `.github/workflows/ci-statusline.yml`: statusline tests (3 OS x Node 22 and 24). Called by `publish.yml`.
 - `.github/workflows/publish.yml`: the release. **Keep this file name and its `release` job**; npm trusted publishing is tied to the name. Keep the `test` job id so check names stay `Release / test / ...`.
 - `.github/workflows/ci-better-diff.yml`: validates and tests the plugin with Claude Code itself.
+- `.github/workflows/ci-agent-bridge.yml`: runs on GitHub-hosted runners (`ubuntu-latest`, `windows-latest`, `macos-latest`, plus `workflow_dispatch`), typechecking and testing `core/`, `opencode/`, `pi/`, and `server/` against offline fake fixtures, then validating `pi/package.json` and the Claude Code plugin.
 - Each workflow only runs for its own folder (`paths:` filters). A new mod gets its own `ci-<mod>.yml`; don't fold it into another mod's workflow.
 - After a push that changes workflows, check the runs with `gh run list` and confirm no new tag appeared.
 
@@ -54,3 +56,12 @@ Every push to `main` that touches `statusline/` runs semantic-release, which rea
 - Text the engine draws can't hold control characters other than tab and newline, or the whole tree is refused. Run file content and paths through `clean()` (CRLF files carry `\r`).
 - Check with `claude plugin validate ./better-diff` and `claude plugin test ./better-diff`. Tests exercise the tree, not the paint, so look at a real Edit after any layout change, then run `/reload-plugins`.
 - When writing test or source files that contain backslashes or control characters, use the Write/Edit tools, not shell heredocs; the shell eats them.
+
+### agent-bridge/
+
+- Dedicated subfolders keep each layer separate: `core/` (shared dependency-free ACP JSON-RPC client, 4-mode permission policy, warm session pool, and `providers/antigravity.ts` + `providers/kiro.ts`), `opencode/` (OpenCode v2 plugin), `pi/` (installable Pi v1.8 package with `pi/package.json`), and `server/` (existing Claude Code MCP plugin + `.claude-plugin/plugin.json` + `commands/`).
+- Starts the vendors' unmodified CLIs (`agy acp` in an isolated `~/.agent-bridge/antigravity` profile, and `kiro-cli acp --agent-engine=v3 --auth-method=cli` using the installed `kiro-cli` login). Never reads saved credentials, modifies CLIs, poses as an editor, or proxies raw model loops. `RESEARCH.md` records what each vendor's terms allow.
+- Antigravity isolation/ACP follows T3 Code's `antigravityAuthSupport.ts` and `AntigravityAcpSupport.ts`; Kiro ACP v3 follows T3 Code's `packages/provider-kiro/`. Check there first when either CLI changes behavior.
+- TypeScript, run directly by Node 22.18+, so the code must stay erasable (`erasableSyntaxOnly` is on). No runtime dependencies (`@opencode/plugin` and Pi are host-provided).
+- Tests run completely offline against `test/fixtures/fake-agy.mjs` and `test/fixtures/fake-kiro.mjs` and need no live accounts.
+- Check with `npm run check` from `agent-bridge/` (or trigger `.github/workflows/ci-agent-bridge.yml` on GitHub-hosted runners), then `claude plugin validate ./agent-bridge` from the root. `claude plugin test` does not apply, because the plugin has no hooks module.
