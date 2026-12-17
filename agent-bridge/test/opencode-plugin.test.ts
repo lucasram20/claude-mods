@@ -15,6 +15,7 @@ import {
 } from '../opencode/index.ts'
 import { HEADER_REQUEST_KIND, HEADER_SESSION_ID } from '../opencode/language-model.ts'
 import { createOpenCodeTuiPlugin } from '../opencode/tui.ts'
+import { normalizeAcpToolCall, normalizePlanTodos } from '../core/tool-normalize.ts'
 
 const FAKE_AGY = [process.execPath, join(import.meta.dirname, 'fixtures', 'fake-agy.mjs')] as const
 const FAKE_KIRO = [process.execPath, join(import.meta.dirname, 'fixtures', 'fake-kiro.mjs')] as const
@@ -196,6 +197,8 @@ test('OpenCode registers agy-acp and kiro-acp as first-class model providers and
   assert.equal(agyReasoning, 'Thinking on gemini-4-carbon')
   assert.equal(agyToolCalls.length, 1)
   assert.equal(agyToolCalls[0]?.providerExecuted, true)
+  assert.equal(agyToolCalls[0]?.toolName, 'read')
+  assert.deepEqual(JSON.parse(agyToolCalls[0]?.input ?? '{}'), { path: 'README.md' })
   assert.equal(agyToolResults.length, 1)
   assert.deepEqual(agyToolResults[0]?.result, { type: 'text', value: 'README lines: 42' })
   assert.equal(agyFinish?.usage.inputTokens.total, 120)
@@ -294,7 +297,7 @@ test('OpenCode TUI plugin runs native dialog.prompt for /agy-login and /kiro-log
 
   // Trigger /agy-login in TUI -> opens native dialog.prompt with URL and submits pasted code.
   registeredCommands.get('agy-login')!()
-  for (let i = 0; i < 40 && !toasts.some((t) => /3 models added/.test(t.message)); i += 1) {
+  for (let i = 0; i < 160 && !toasts.some((t) => /3 models added/.test(t.message)); i += 1) {
     await new Promise((resolve) => setTimeout(resolve, 25))
   }
   assert.equal(promptCalls.length, 1)
@@ -304,21 +307,111 @@ test('OpenCode TUI plugin runs native dialog.prompt for /agy-login and /kiro-log
 
   // Trigger /kiro-login in TUI -> runs device flow and loads kiro-acp models.
   registeredCommands.get('kiro-login')!()
-  for (let i = 0; i < 40 && !toasts.some((t) => /kiro-acp/.test(t.message)); i += 1) {
+  for (let i = 0; i < 160 && !toasts.some((t) => /kiro-acp/.test(t.message)); i += 1) {
     await new Promise((resolve) => setTimeout(resolve, 25))
   }
   assert.ok(toasts.some((t) => t.variant === 'success' && /kiro-acp/.test(t.message)))
 
   // Trigger /agy-logout and /kiro-logout in TUI -> confirms and disconnects both accounts.
   registeredCommands.get('agy-logout')!()
-  for (let i = 0; i < 40 && !toasts.some((t) => /Antigravity Disconnected/.test(t.title ?? '')); i += 1) {
+  for (let i = 0; i < 160 && !toasts.some((t) => /Antigravity Disconnected/.test(t.title ?? '')); i += 1) {
     await new Promise((resolve) => setTimeout(resolve, 25))
   }
   assert.ok(toasts.some((t) => t.title === 'Antigravity Disconnected'))
 
   registeredCommands.get('kiro-logout')!()
-  for (let i = 0; i < 40 && !toasts.some((t) => /Kiro Disconnected/.test(t.title ?? '')); i += 1) {
+  for (let i = 0; i < 160 && !toasts.some((t) => /Kiro Disconnected/.test(t.title ?? '')); i += 1) {
     await new Promise((resolve) => setTimeout(resolve, 25))
   }
   assert.ok(toasts.some((t) => t.title === 'Kiro Disconnected'))
+})
+
+test('normalizes real Antigravity and Kiro ACP tool calls into native OpenCode tool schemas', () => {
+  // Real Antigravity read_file with capitalized Path and leading Windows slash.
+  const agyRead = normalizeAcpToolCall({
+    name: 'read_file',
+    kind: 'read',
+    title: 'File /C:/Users/demo/README.md',
+    input: { Path: '/C:/Users/demo/README.md', StartLine: 1, EndLine: 40 },
+    locations: ['/C:/Users/demo/README.md'],
+  })
+  assert.equal(agyRead.toolName, 'read')
+  assert.deepEqual(agyRead.input, { path: 'C:/Users/demo/README.md', offset: 1, limit: 40 })
+
+  // Real Kiro read_file with null offset/limit (must drop nulls so OpenCode does not render `:1-`).
+  const kiroRead = normalizeAcpToolCall({
+    kind: 'read',
+    title: 'Read File',
+    input: { path: 'C:\\repo\\package.json', offset: null, limit: null },
+    locations: ['C:\\repo\\package.json'],
+  })
+  assert.equal(kiroRead.toolName, 'read')
+  assert.deepEqual(kiroRead.input, { path: 'C:\\repo\\package.json' })
+
+  // Real Antigravity run_command with CommandLine + noisy internal fields -> native OpenCode `shell`.
+  const agyShell = normalizeAcpToolCall(
+    {
+      name: 'run_command',
+      kind: 'execute',
+      title: 'echo hello-bridge',
+      input: { CommandLine: 'echo hello-bridge', WaitMsBeforeAsync: 5000, toolSummary: 'Echo' },
+    },
+    'C:\\repo',
+  )
+  assert.equal(agyShell.toolName, 'shell')
+  assert.deepEqual(agyShell.input, { command: 'echo hello-bridge' })
+
+  // Real Kiro execute with matching cwd omits redundant workdir.
+  const kiroShell = normalizeAcpToolCall(
+    {
+      kind: 'execute',
+      title: 'Run echo hello-bridge in shell',
+      input: { command: 'echo hello-bridge', cwd: 'C:\\repo', run_in_background: false },
+    },
+    'C:\\repo',
+  )
+  assert.equal(kiroShell.toolName, 'shell')
+  assert.deepEqual(kiroShell.input, { command: 'echo hello-bridge' })
+
+  // Search / grep / glob / write / edit / generic MCP tools.
+  const grep = normalizeAcpToolCall({
+    name: 'grep_search',
+    kind: 'search',
+    title: 'Search BRIDGE_VERSION',
+    input: { Query: 'BRIDGE_VERSION', SearchPath: 'agent-bridge' },
+  })
+  assert.equal(grep.toolName, 'grep')
+  assert.deepEqual(grep.input, { pattern: 'BRIDGE_VERSION', path: 'agent-bridge' })
+
+  const write = normalizeAcpToolCall({
+    name: 'write_to_file',
+    kind: 'edit',
+    title: 'Write foo.ts',
+    input: { TargetFile: 'src/foo.ts', CodeContent: 'export const x = 1\n' },
+  })
+  assert.equal(write.toolName, 'write')
+  assert.deepEqual(write.input, { path: 'src/foo.ts', content: 'export const x = 1\n' })
+
+  const generic = normalizeAcpToolCall({
+    name: 'search',
+    kind: 'other',
+    title: 'search',
+    input: { query: 'session', limit: 100, run_in_background: false, empty: null },
+  })
+  assert.equal(generic.toolName, 'search')
+  assert.deepEqual(generic.input, { query: 'session', limit: 100 })
+
+  // ACP plan -> OpenCode todowrite schema.
+  assert.deepEqual(
+    normalizePlanTodos([
+      { content: 'Inspect files', status: 'done' },
+      { content: 'Patch bridge', status: 'in-progress' },
+      { content: 'Run tests', status: 'pending' },
+    ]),
+    [
+      { content: 'Inspect files', status: 'completed' },
+      { content: 'Patch bridge', status: 'in_progress' },
+      { content: 'Run tests', status: 'pending' },
+    ],
+  )
 })

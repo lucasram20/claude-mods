@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process'
 import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 export type InstallTarget = 'all' | 'opencode' | 'pi'
 
@@ -16,6 +16,8 @@ export interface HostConfigState {
   configExists: boolean
   installed: boolean
   registeredPath?: string
+  /** OpenCode install strategy: auto-discovered `~/.config/opencode/plugins/agent-bridge` vs legacy `opencode.json`. */
+  installMode?: 'directory' | 'legacy-config'
 }
 
 export interface VersionStamp {
@@ -73,6 +75,7 @@ export interface InstallerPaths {
   runtimeDir: string
   antigravityProfileDir: string
   opencodeConfigPath: string
+  opencodePluginDir: string
   piSettingsPath: string
   runtimeSourceDir?: string
 }
@@ -87,9 +90,9 @@ export function resolveInstallerPaths(env: NodeJS.ProcessEnv = process.env, home
     ? resolve(env.AGENT_BRIDGE_HOME.trim())
     : join(home, '.agent-bridge')
   const xdgConfig = env.XDG_CONFIG_HOME?.trim()
-  const opencodeConfigPath = xdgConfig
-    ? join(resolve(xdgConfig), 'opencode', 'opencode.json')
-    : join(home, '.config', 'opencode', 'opencode.json')
+  const opencodeDir = xdgConfig ? join(resolve(xdgConfig), 'opencode') : join(home, '.config', 'opencode')
+  const opencodeConfigPath = join(opencodeDir, 'opencode.json')
+  const opencodePluginDir = join(opencodeDir, 'plugins', 'agent-bridge')
   const piDir = env.PI_CODING_AGENT_DIR?.trim()
     ? resolve(env.PI_CODING_AGENT_DIR.trim())
     : join(home, '.pi', 'agent')
@@ -100,6 +103,7 @@ export function resolveInstallerPaths(env: NodeJS.ProcessEnv = process.env, home
     runtimeDir: join(bridgeHome, 'runtime'),
     antigravityProfileDir: join(bridgeHome, 'antigravity'),
     opencodeConfigPath,
+    opencodePluginDir,
     piSettingsPath,
   }
 }
@@ -201,7 +205,7 @@ function isAgentBridgePath(entry: string, kind: 'opencode' | 'pi', baseDir: stri
 
 function readJsonObject(filePath: string): Record<string, unknown> {
   if (!existsSync(filePath)) return {}
-  const raw = readFileSync(filePath, 'utf8').trim()
+  const raw = readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '').trim()
   if (!raw) return {}
   const parsed: unknown = JSON.parse(raw)
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
@@ -223,15 +227,49 @@ export function inspectHostConfigs(paths: InstallerPaths): {
   opencodeConfig: HostConfigState
   piConfig: HostConfigState
 } {
-  const inspectOne = (configPath: string, key: 'plugins' | 'packages', kind: 'opencode' | 'pi'): HostConfigState => {
+  const inspectOpenCode = (): HostConfigState => {
+    const pluginManifest = join(paths.opencodePluginDir, 'package.json')
+    const configExists = existsSync(paths.opencodeConfigPath)
+    if (existsSync(pluginManifest)) {
+      return {
+        configPath: paths.opencodePluginDir,
+        configExists: true,
+        installed: true,
+        registeredPath: normalizeConfigPath(resolve(paths.opencodePluginDir)),
+        installMode: 'directory',
+      }
+    }
+    if (!configExists) {
+      return { configPath: paths.opencodePluginDir, configExists: false, installed: false }
+    }
+    try {
+      const data = readJsonObject(paths.opencodeConfigPath)
+      const list = Array.isArray(data.plugins) ? data.plugins : []
+      const baseDir = dirname(paths.opencodeConfigPath)
+      const found = list.find(
+        (entry): entry is string => typeof entry === 'string' && isAgentBridgePath(entry, 'opencode', baseDir),
+      )
+      return {
+        configPath: found ? paths.opencodeConfigPath : paths.opencodePluginDir,
+        configExists: true,
+        installed: Boolean(found),
+        ...(found ? { registeredPath: found, installMode: 'legacy-config' as const } : {}),
+      }
+    } catch {
+      return { configPath: paths.opencodePluginDir, configExists: true, installed: false }
+    }
+  }
+
+  const inspectPi = (): HostConfigState => {
+    const configPath = paths.piSettingsPath
     const configExists = existsSync(configPath)
     if (!configExists) return { configPath, configExists: false, installed: false }
     try {
       const data = readJsonObject(configPath)
-      const list = Array.isArray(data[key]) ? data[key] : []
+      const list = Array.isArray(data.packages) ? data.packages : []
       const baseDir = dirname(configPath)
       const found = list.find(
-        (entry): entry is string => typeof entry === 'string' && isAgentBridgePath(entry, kind, baseDir),
+        (entry): entry is string => typeof entry === 'string' && isAgentBridgePath(entry, 'pi', baseDir),
       )
       return {
         configPath,
@@ -243,9 +281,10 @@ export function inspectHostConfigs(paths: InstallerPaths): {
       return { configPath, configExists: true, installed: false }
     }
   }
+
   return {
-    opencodeConfig: inspectOne(paths.opencodeConfigPath, 'plugins', 'opencode'),
-    piConfig: inspectOne(paths.piSettingsPath, 'packages', 'pi'),
+    opencodeConfig: inspectOpenCode(),
+    piConfig: inspectPi(),
   }
 }
 
@@ -393,6 +432,109 @@ export function syncRuntimeFiles(sourceDir: string, runtimeDir: string, version?
   }
 }
 
+/**
+ * Installs Agent Bridge as an auto-discovered OpenCode v2 directory plugin at
+ * `~/.config/opencode/plugins/agent-bridge/`.
+ *
+ * OpenCode auto-discovers both server (`exports["."]`) and TUI (`exports["./tui"]`)
+ * from `~/.config/opencode/plugins/<dir>/` without relying on `opencode.json`, so
+ * external config writers (such as Larp or provider setup scripts) overwriting
+ * `opencode.json` can never disable Agent Bridge. Any legacy `opencode.json`
+ * `plugins` entry is also removed so OpenCode never reports a duplicate plugin ID.
+ */
+export function installOpenCodeAutoPlugin(
+  pluginDir: string,
+  runtimeOpenCodeDir: string,
+  opencodeConfigPath: string,
+  version = '0.1.2',
+): { configPath: string; pluginPath: string; backupPath?: string } {
+  const resolvedPluginDir = resolve(pluginDir)
+  const resolvedRuntimeDir = resolve(runtimeOpenCodeDir)
+  const indexUrl = pathToFileURL(join(resolvedRuntimeDir, 'index.ts')).href
+  const tuiUrl = pathToFileURL(join(resolvedRuntimeDir, 'tui.ts')).href
+
+  mkdirSync(resolvedPluginDir, { recursive: true })
+  const manifest = {
+    name: 'claude-mods-agent-bridge-opencode',
+    version,
+    private: true,
+    type: 'module',
+    exports: {
+      '.': './index.ts',
+      './tui': './tui.ts',
+    },
+  }
+  writeFileSync(join(resolvedPluginDir, 'package.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
+  writeFileSync(
+    join(resolvedPluginDir, 'index.ts'),
+    [
+      '// Managed by Agent Bridge installer — auto-discovered by OpenCode v2.',
+      '// Safe against external tools (e.g. Larp) overwriting opencode.json.',
+      `export * from ${JSON.stringify(indexUrl)}`,
+      `export { default } from ${JSON.stringify(indexUrl)}`,
+      '',
+    ].join('\n'),
+    'utf8',
+  )
+  writeFileSync(
+    join(resolvedPluginDir, 'tui.ts'),
+    [
+      '// Managed by Agent Bridge installer — auto-discovered by OpenCode v2 TUI.',
+      `export * from ${JSON.stringify(tuiUrl)}`,
+      `export { default } from ${JSON.stringify(tuiUrl)}`,
+      '',
+    ].join('\n'),
+    'utf8',
+  )
+
+  // Clean up any legacy opencode.json registration so OpenCode never sees a duplicate plugin ID.
+  let backupPath: string | undefined
+  if (existsSync(opencodeConfigPath)) {
+    try {
+      const data = readJsonObject(opencodeConfigPath)
+      const baseDir = dirname(opencodeConfigPath)
+      const hasLegacy =
+        Array.isArray(data.plugins) &&
+        data.plugins.some((entry) => typeof entry === 'string' && isAgentBridgePath(entry, 'opencode', baseDir))
+      if (hasLegacy) {
+        backupPath = ensureBackup(opencodeConfigPath)
+        unpatchOpenCodeConfig(opencodeConfigPath)
+      }
+    } catch {
+      // Never fail auto-plugin installation if opencode.json is temporarily unparseable.
+    }
+  }
+
+  return {
+    configPath: resolvedPluginDir,
+    pluginPath: normalizeConfigPath(resolvedPluginDir),
+    ...(backupPath ? { backupPath } : {}),
+  }
+}
+
+export function uninstallOpenCodeAutoPlugin(
+  pluginDir: string,
+  opencodeConfigPath: string,
+): { configPath: string; removed: boolean } {
+  let removedDir = false
+  if (existsSync(pluginDir)) {
+    rmSync(pluginDir, { recursive: true, force: true })
+    removedDir = true
+  }
+  let removedLegacy = false
+  if (existsSync(opencodeConfigPath)) {
+    try {
+      removedLegacy = unpatchOpenCodeConfig(opencodeConfigPath).removed
+    } catch {
+      // Ignore unreadable opencode.json during uninstall.
+    }
+  }
+  return {
+    configPath: removedDir ? resolve(pluginDir) : opencodeConfigPath,
+    removed: removedDir || removedLegacy,
+  }
+}
+
 export function patchOpenCodeConfig(
   configPath: string,
   pluginDir: string,
@@ -473,7 +615,12 @@ export async function installAgentBridge(
   let pi: InstallResult['pi']
 
   if (target === 'all' || target === 'opencode') {
-    const patched = patchOpenCodeConfig(paths.opencodeConfigPath, join(paths.runtimeDir, 'opencode'))
+    const installed = installOpenCodeAutoPlugin(
+      paths.opencodePluginDir,
+      join(paths.runtimeDir, 'opencode'),
+      paths.opencodeConfigPath,
+      options.version,
+    )
     let reloaded = false
     if (options.reloadOpenCode !== false) {
       const reloadRes = await runCommandQuick('opencode', ['reload'], 5_000)
@@ -482,7 +629,7 @@ export async function installAgentBridge(
         warnings.push('OpenCode was not reloaded automatically (restart OpenCode or run `opencode reload`).')
       }
     }
-    opencode = { ...patched, reloaded }
+    opencode = { ...installed, reloaded }
   }
 
   if (target === 'all' || target === 'pi') {
@@ -506,7 +653,7 @@ export async function uninstallAgentBridge(
   let pi: UninstallResult['pi']
 
   if (target === 'all' || target === 'opencode') {
-    const removed = unpatchOpenCodeConfig(paths.opencodeConfigPath)
+    const removed = uninstallOpenCodeAutoPlugin(paths.opencodePluginDir, paths.opencodeConfigPath)
     let reloaded = false
     if (removed.removed && options.reloadOpenCode !== false) {
       const reloadRes = await runCommandQuick('opencode', ['reload'], 5_000)
@@ -557,12 +704,9 @@ export async function updateInstalledAgentBridge(
     existsSync(join(paths.runtimeDir, 'pi', 'package.json'))
   const previousVersion = readVersionStamp(paths.runtimeDir)?.version ?? readVersionStamp(paths.bridgeHome)?.version
 
-  const expectedOpenCodePath = normalizeConfigPath(resolve(join(paths.runtimeDir, 'opencode'))).toLowerCase()
   const expectedPiPath = normalizeConfigPath(resolve(join(paths.runtimeDir, 'pi'))).toLowerCase()
-  const openCodeOnRuntime =
-    !opencodeConfig.installed ||
-    normalizeConfigPath(resolve(dirname(paths.opencodeConfigPath), opencodeConfig.registeredPath ?? '')).toLowerCase() ===
-      expectedOpenCodePath
+  const openCodeOnAutoDir =
+    !opencodeConfig.installed || opencodeConfig.installMode === 'directory'
   const piOnRuntime =
     !piConfig.installed ||
     normalizeConfigPath(resolve(dirname(paths.piSettingsPath), piConfig.registeredPath ?? '')).toLowerCase() ===
@@ -571,7 +715,7 @@ export async function updateInstalledAgentBridge(
   const alreadyLatest =
     !options.force &&
     runtimeExists &&
-    openCodeOnRuntime &&
+    openCodeOnAutoDir &&
     piOnRuntime &&
     previousVersion !== undefined &&
     compareSemver(previousVersion, currentVersion) >= 0

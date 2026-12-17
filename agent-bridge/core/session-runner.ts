@@ -1,4 +1,5 @@
 import type { AcpClient } from './acp-client.ts'
+import { normalizeAcpPath } from './tool-normalize.ts'
 import {
   evaluatePermissionPolicy,
   parsePermissionPrompt,
@@ -13,6 +14,7 @@ import type {
   ProviderId,
   RecordedToolCall,
   SessionSummary,
+  ToolCallDiff,
   TurnEvent,
   TurnRequest,
   TurnResult,
@@ -105,32 +107,81 @@ function extractLocations(value: unknown): string[] | undefined {
   const paths: string[] = []
   for (const item of value) {
     if (typeof item === 'string' && item.trim()) {
-      paths.push(item.trim())
+      paths.push(normalizeAcpPath(item))
       continue
     }
     const record = asRecord(item)
     const candidate = typeof record?.path === 'string' ? record.path.trim() : undefined
-    if (candidate) paths.push(candidate)
+    if (candidate) paths.push(normalizeAcpPath(candidate))
   }
   return paths.length > 0 ? paths : undefined
 }
 
-function extractToolInput(rawInput: unknown, locations?: readonly string[]): Record<string, unknown> | undefined {
-  const record = asRecord(rawInput)
-  if (record && Object.keys(record).length > 0) return record
-  if (typeof rawInput === 'string' && rawInput.trim()) {
-    try {
-      const parsed = JSON.parse(rawInput)
-      const parsedRecord = asRecord(parsed)
-      if (parsedRecord && Object.keys(parsedRecord).length > 0) return parsedRecord
-    } catch {
-      return { input: rawInput.trim().slice(0, 2_000) }
+function extractToolDiffs(content: unknown): ToolCallDiff[] | undefined {
+  if (!Array.isArray(content)) return undefined
+  const diffs: ToolCallDiff[] = []
+  for (const item of content) {
+    const record = asRecord(item)
+    if (!record || record.type !== 'diff') continue
+    const rawPath = typeof record.path === 'string' && record.path.trim() ? record.path.trim() : 'file'
+    const oldText = typeof record.oldText === 'string' ? record.oldText : undefined
+    const newText = typeof record.newText === 'string' ? record.newText : undefined
+    diffs.push({
+      path: normalizeAcpPath(rawPath),
+      ...(oldText !== undefined ? { oldText } : {}),
+      ...(newText !== undefined ? { newText } : {}),
+    })
+  }
+  return diffs.length > 0 ? diffs : undefined
+}
+
+function extractToolInput(
+  rawInput: unknown,
+  args: unknown,
+  locations?: readonly string[],
+): Record<string, unknown> | undefined {
+  for (const candidate of [rawInput, args]) {
+    const record = asRecord(candidate)
+    if (record && Object.keys(record).length > 0) return record
+    if (typeof candidate === 'string' && candidate.trim()) {
+      try {
+        const parsed = JSON.parse(candidate)
+        const parsedRecord = asRecord(parsed)
+        if (parsedRecord && Object.keys(parsedRecord).length > 0) return parsedRecord
+      } catch {
+        return { input: candidate.trim().slice(0, 2_000) }
+      }
     }
   }
   if (locations && locations.length > 0) {
     return locations.length === 1 ? { path: locations[0] } : { paths: [...locations] }
   }
   return undefined
+}
+
+function cleanShellOutputWrapper(text: string): string {
+  const normalized = text.replace(/\r\n/g, '\n').trim()
+  // Antigravity ACP wraps successful run_command output with "Command exited with code 0.\n\nCommand output:\n..."
+  const agyOk = /^Command exited with code 0\.\s*\n+Command output:\n([\s\S]*)$/.exec(normalized)
+  if (agyOk?.[1] !== undefined) return agyOk[1].trim()
+  // Kiro ACP wraps successful shell output with "Output:\n...\n\nExit Code: 0"
+  const kiroOk = /^Output:\n([\s\S]*?)\n+Exit Code:\s*0$/.exec(normalized)
+  if (kiroOk?.[1] !== undefined) return kiroOk[1].trim()
+  // Kiro ACP wraps read_file output in <file name="..." ...>\n<content>\n...\n</content>\n</file>
+  const kiroFile = /^<file\b[^>]*>\s*<content>\n?([\s\S]*?)\n?<\/content>\s*<\/file>$/.exec(normalized)
+  if (kiroFile?.[1] !== undefined) return kiroFile[1].trimEnd()
+  return normalized
+}
+
+function combineToolOutputs(contentText: string, rawOutputText: string): string {
+  const a = cleanShellOutputWrapper(contentText)
+  const b = cleanShellOutputWrapper(rawOutputText)
+  if (!a) return b.slice(0, MAX_TOOL_OUTPUT_CHARS)
+  if (!b) return a.slice(0, MAX_TOOL_OUTPUT_CHARS)
+  // Prefer clean non-duplicated output when both content and rawOutput report the same payload.
+  if (a === b || a.includes(b)) return (b.length > 0 && a.length > b.length && b.length >= a.length * 0.5 ? b : a).slice(0, MAX_TOOL_OUTPUT_CHARS)
+  if (b.includes(a)) return a.slice(0, MAX_TOOL_OUTPUT_CHARS)
+  return `${a}\n${b}`.slice(0, MAX_TOOL_OUTPUT_CHARS)
 }
 
 function formatDiffSnippet(path: string, oldText: string | undefined, newText: string | undefined): string {
@@ -174,6 +225,7 @@ function extractRawOutput(rawOutput: unknown): string {
   if (typeof rawOutput === 'string') return rawOutput.trim().slice(0, MAX_TOOL_OUTPUT_CHARS)
   const record = asRecord(rawOutput)
   if (record) {
+    const exitCode = finiteNumber(record.exitCode) ?? finiteNumber(record.exit_code)
     const text =
       (typeof record.output === 'string' && record.output) ||
       (typeof record.stdout === 'string' && record.stdout) ||
@@ -181,7 +233,13 @@ function extractRawOutput(rawOutput: unknown): string {
       (typeof record.content === 'string' && record.content) ||
       (typeof record.error === 'string' && record.error) ||
       (typeof record.message === 'string' && record.message)
-    if (text && text.trim()) return text.trim().slice(0, MAX_TOOL_OUTPUT_CHARS)
+    if (text && text.trim()) {
+      const cleaned = cleanShellOutputWrapper(text)
+      if (exitCode !== undefined && exitCode !== 0 && !/exit\s*code/i.test(cleaned)) {
+        return `${cleaned}\n\nExit code: ${exitCode}`.slice(0, MAX_TOOL_OUTPUT_CHARS)
+      }
+      return cleaned.slice(0, MAX_TOOL_OUTPUT_CHARS)
+    }
     try {
       const encoded = JSON.stringify(record, null, 2)
       if (encoded && encoded !== '{}') return encoded.slice(0, MAX_TOOL_OUTPUT_CHARS)
@@ -197,14 +255,20 @@ function extractRawOutput(rawOutput: unknown): string {
 }
 
 function extractUsage(value: unknown): TurnUsage | undefined {
-  const record = asRecord(value)
-  if (!record) return undefined
+  const root = asRecord(value)
+  if (!root) return undefined
+  // Antigravity ACP emits detailed per-turn usage nested inside `_meta.antigravity.turnUsage`.
+  const agyTurnUsage = asRecord(asRecord(asRecord(root._meta)?.antigravity)?.turnUsage)
+  const record = agyTurnUsage ?? root
   const inputTokens = finiteNumber(record.inputTokens) ?? finiteNumber(record.input_tokens)
   const outputTokens = finiteNumber(record.outputTokens) ?? finiteNumber(record.output_tokens)
   const cachedReadTokens = finiteNumber(record.cachedReadTokens) ?? finiteNumber(record.cached_read_tokens)
   const cachedWriteTokens = finiteNumber(record.cachedWriteTokens) ?? finiteNumber(record.cached_write_tokens)
   const thoughtTokens = finiteNumber(record.thoughtTokens) ?? finiteNumber(record.thought_tokens)
-  const totalTokens = finiteNumber(record.totalTokens) ?? finiteNumber(record.total_tokens) ?? finiteNumber(record.used)
+  const totalTokens =
+    finiteNumber(record.totalTokens) ??
+    finiteNumber(record.total_tokens) ??
+    finiteNumber(root.used)
   if (
     inputTokens === undefined &&
     outputTokens === undefined &&
@@ -433,40 +497,44 @@ export function createSessionPool(options: SessionPoolOptions) {
     if (kind === 'tool_call' || kind === 'tool_call_update') {
       const toolCallId = typeof update.toolCallId === 'string' ? update.toolCallId : `call-${turn.toolCalls.size + 1}`
       const existing = turn.toolCalls.get(toolCallId)
+      const name = (typeof update.name === 'string' && update.name.trim()) || existing?.name
       const title =
         (typeof update.title === 'string' && update.title.trim()) ||
         existing?.title ||
+        name ||
         (typeof update.kind === 'string' ? update.kind : 'Tool call')
       const toolKind = (typeof update.kind === 'string' && update.kind) || existing?.kind
       const status = (typeof update.status === 'string' && update.status) || existing?.status
       const locations = extractLocations(update.locations) ?? existing?.locations
-      const input = extractToolInput(update.rawInput, locations) ?? existing?.input
-      const chunkOutput = [extractToolContent(update.content), extractRawOutput(update.rawOutput)]
-        .filter((piece) => piece.length > 0)
-        .join('\n')
-        .slice(0, MAX_TOOL_OUTPUT_CHARS)
+      const diffs = extractToolDiffs(update.content) ?? existing?.diffs
+      const input = extractToolInput(update.rawInput, update.args, locations) ?? existing?.input
+      const chunkOutput = combineToolOutputs(extractToolContent(update.content), extractRawOutput(update.rawOutput))
       const output = chunkOutput || existing?.output
       const isError = status === 'failed' ? true : existing?.isError
       const recorded: RecordedToolCall = {
         id: toolCallId,
+        ...(name ? { name } : {}),
         title,
         ...(toolKind ? { kind: toolKind } : {}),
         ...(status ? { status } : {}),
         ...(input ? { input } : {}),
         ...(output ? { output } : {}),
         ...(locations ? { locations } : {}),
+        ...(diffs ? { diffs } : {}),
         ...(isError ? { isError } : {}),
       }
       turn.toolCalls.set(toolCallId, recorded)
       turn.onEvent?.({
         type: 'tool_call',
         toolCallId,
+        ...(name ? { name } : {}),
         title,
         ...(toolKind ? { kind: toolKind } : {}),
         ...(status ? { status } : {}),
         ...(input ? { input } : {}),
         ...(output ? { output } : {}),
         ...(locations ? { locations } : {}),
+        ...(diffs ? { diffs } : {}),
         ...(isError ? { isError } : {}),
       })
     }

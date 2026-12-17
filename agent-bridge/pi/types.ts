@@ -15,7 +15,33 @@ export interface PiUIContext {
   input(title: string, placeholder?: string, opts?: PiDialogOptions): Promise<string | undefined>
   notify(message: string, type?: 'info' | 'warning' | 'error'): void
   setStatus(key: string, text: string | undefined): void
+  setWidget?(key: string, content: string[] | undefined): void
 }
+
+export interface PiTheme {
+  fg(color: string, text: string): string
+  bg(color: string, text: string): string
+  bold(text: string): string
+  italic?(text: string): string
+}
+
+export interface PiComponent {
+  render(width: number): string[]
+  invalidate(): void
+}
+
+export interface PiMessageRenderOptions {
+  expanded: boolean
+  outputPad: number
+  keyHint?: (action: string, description: string) => string
+  keyText?: (action: string) => string
+}
+
+export type PiMessageRenderer<T = unknown> = (
+  message: PiCustomMessage<T>,
+  options: PiMessageRenderOptions,
+  theme: PiTheme,
+) => PiComponent | undefined
 
 export interface PiExtensionContext {
   ui: PiUIContext
@@ -169,6 +195,7 @@ export interface PiExtensionAPI {
   on(event: 'session_shutdown', handler: () => Promise<void> | void): () => void
   registerCommand(name: string, options: PiCommandOptions): void
   registerProvider(name: string, config: PiProviderConfig): void
+  registerMessageRenderer?<T = unknown>(customType: string, renderer: PiMessageRenderer<T>): void
   sendMessage<T = unknown>(
     message: PiCustomMessage<T>,
     options?: { triggerTurn?: boolean; deliverAs?: 'steer' | 'followUp' | 'nextTurn' },

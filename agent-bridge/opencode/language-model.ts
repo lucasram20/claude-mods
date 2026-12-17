@@ -6,6 +6,12 @@ import type {
   LanguageModelV3StreamResult,
   LanguageModelV3Usage,
 } from '@ai-sdk/provider'
+import {
+  hasReadyToolInput,
+  normalizeAcpToolCall,
+  normalizePlanTodos,
+  type AcpToolSnapshot,
+} from '../core/tool-normalize.ts'
 import type { PermissionDecision, PermissionMode, PermissionPrompt, ProviderId, TurnEvent, TurnResult, TurnUsage } from '../core/types.ts'
 
 export const HEADER_SESSION_ID = 'x-agent-bridge-session-id'
@@ -29,38 +35,13 @@ export interface AcpLanguageModelOptions {
   provider: ProviderId
   modelId: string
   runner: AcpLanguageModelRunner
+  /** Optional workspace directory for omitting redundant workdir prefixes on native `shell` cards. */
+  cwd?: string
 }
 
 const EMPTY_USAGE: LanguageModelV3Usage = {
   inputTokens: { total: undefined, noCache: undefined, cacheRead: undefined, cacheWrite: undefined },
   outputTokens: { total: undefined, text: undefined, reasoning: undefined },
-}
-
-/** OpenCode tool names with specialized TUI schemas we avoid colliding with for generic ACP tools. */
-const RESERVED_OPENCODE_TOOLS = new Set([
-  'shell',
-  'bash',
-  'glob',
-  'read',
-  'grep',
-  'webfetch',
-  'websearch',
-  'write',
-  'edit',
-  'subagent',
-  'task',
-  'execute',
-  'patch',
-  'apply_patch',
-  'todowrite',
-  'question',
-  'skill',
-])
-
-function toOpenCodeToolName(title: string, kind: string | undefined): string {
-  const cleaned = title.replace(/\s+/g, ' ').trim().slice(0, 64)
-  const base = cleaned || (kind ? `acp:${kind}` : 'acp:tool')
-  return RESERVED_OPENCODE_TOOLS.has(base.toLowerCase()) ? `acp:${base}` : base
 }
 
 function toOpenCodeUsage(usage: TurnUsage | undefined): LanguageModelV3Usage {
@@ -192,20 +173,44 @@ export function createAcpLanguageModel(config: AcpLanguageModelOptions): Languag
             return id
           }
 
-          const activeTools = new Map<
-            string,
-            { toolName: string; settled: boolean; lastOutput?: string; isError?: boolean }
-          >()
+          interface ToolStreamState {
+            emitted: boolean
+            settled: boolean
+            toolName?: string
+            snapshot: AcpToolSnapshot
+            lastOutput?: string
+            isError?: boolean
+          }
+
+          const activeTools = new Map<string, ToolStreamState>()
+          let planSeq = 0
+          let lastPlanFingerprint = ''
+
+          const emitToolCall = (toolCallId: string, state: ToolStreamState) => {
+            if (state.emitted) return
+            closeBlock()
+            const normalized = normalizeAcpToolCall(state.snapshot, config.cwd)
+            state.emitted = true
+            state.toolName = normalized.toolName
+            controller.enqueue({
+              type: 'tool-call',
+              toolCallId,
+              toolName: normalized.toolName,
+              input: JSON.stringify(normalized.input),
+              providerExecuted: true,
+            })
+          }
 
           const settleTool = (toolCallId: string, output: string | undefined, isError: boolean) => {
             const state = activeTools.get(toolCallId)
             if (!state || state.settled) return
+            if (!state.emitted) emitToolCall(toolCallId, state)
             state.settled = true
             const text = output?.trim() || (isError ? 'Tool call failed' : 'Completed')
             controller.enqueue({
               type: 'tool-result',
               toolCallId,
-              toolName: state.toolName,
+              toolName: state.toolName ?? 'tool',
               // OpenCode's `ToolResultValue.make` preserves `{ type: 'text', value }` verbatim for unquoted multiline output.
               result: isError ? text : { type: 'text', value: text },
               ...(isError ? { isError: true } : {}),
@@ -220,35 +225,53 @@ export function createAcpLanguageModel(config: AcpLanguageModelOptions): Languag
               return
             }
             if (event.type === 'plan') {
-              const id = ensureBlock('reasoning')
-              const lines = event.entries.map((entry) => `- [${entry.status}] ${entry.content}`)
-              controller.enqueue({ type: 'reasoning-delta', id, delta: `\n**Plan**\n${lines.join('\n')}\n` })
+              const todos = normalizePlanTodos(event.entries)
+              if (todos.length === 0) return
+              const fingerprint = JSON.stringify(todos)
+              if (fingerprint === lastPlanFingerprint) return
+              lastPlanFingerprint = fingerprint
+              closeBlock()
+              const planCallId = `${config.provider}-plan-${++planSeq}`
+              controller.enqueue({
+                type: 'tool-call',
+                toolCallId: planCallId,
+                toolName: 'todowrite',
+                input: JSON.stringify({ todos }),
+                providerExecuted: true,
+              })
+              controller.enqueue({
+                type: 'tool-result',
+                toolCallId: planCallId,
+                toolName: 'todowrite',
+                result: { type: 'text', value: `Updated ${todos.length} todo${todos.length === 1 ? '' : 's'}` },
+              })
               return
             }
             if (event.type === 'tool_call') {
-              let state = activeTools.get(event.toolCallId)
-              if (!state) {
-                closeBlock()
-                const toolName = toOpenCodeToolName(event.title, event.kind)
-                const inputObj: Record<string, unknown> =
-                  event.input ??
-                  (event.locations && event.locations.length > 0
-                    ? event.locations.length === 1
-                      ? { path: event.locations[0] }
-                      : { paths: [...event.locations] }
-                    : {})
-                state = { toolName, settled: false }
-                activeTools.set(event.toolCallId, state)
-                controller.enqueue({
-                  type: 'tool-call',
-                  toolCallId: event.toolCallId,
-                  toolName,
-                  input: JSON.stringify(inputObj),
-                  providerExecuted: true,
-                })
+              const prev = activeTools.get(event.toolCallId)
+              const snapshot: AcpToolSnapshot = {
+                ...(event.name || prev?.snapshot.name ? { name: event.name ?? prev?.snapshot.name } : {}),
+                title: event.title || prev?.snapshot.title || 'Tool call',
+                ...(event.kind || prev?.snapshot.kind ? { kind: event.kind ?? prev?.snapshot.kind } : {}),
+                ...(event.status || prev?.snapshot.status ? { status: event.status ?? prev?.snapshot.status } : {}),
+                ...(event.input || prev?.snapshot.input ? { input: event.input ?? prev?.snapshot.input } : {}),
+                ...(event.locations || prev?.snapshot.locations
+                  ? { locations: event.locations ?? prev?.snapshot.locations }
+                  : {}),
+                ...(event.diffs || prev?.snapshot.diffs ? { diffs: event.diffs ?? prev?.snapshot.diffs } : {}),
+                ...(event.output || prev?.snapshot.output ? { output: event.output ?? prev?.snapshot.output } : {}),
+                ...(event.isError || prev?.snapshot.isError ? { isError: true } : {}),
               }
+              const state: ToolStreamState = prev ?? { emitted: false, settled: false, snapshot }
+              state.snapshot = snapshot
+              activeTools.set(event.toolCallId, state)
+
               if (event.output) state.lastOutput = event.output
               if (event.isError) state.isError = true
+
+              if (!state.emitted && hasReadyToolInput(snapshot)) {
+                emitToolCall(event.toolCallId, state)
+              }
               if (event.status === 'completed' || event.status === 'failed') {
                 settleTool(event.toolCallId, state.lastOutput, Boolean(state.isError || event.status === 'failed'))
               }

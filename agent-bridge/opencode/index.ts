@@ -230,12 +230,24 @@ export function createOpenCodePlugin(pluginOptions: OpenCodeBridgePluginOptions 
         if (matchesPackage(event.package, AGY_SDK_PACKAGE)) {
           event.sdk = {
             languageModel: (modelId: string) =>
-              createAcpLanguageModel({ providerId: AGY_PROVIDER_ID, provider: 'antigravity', modelId, runner }),
+              createAcpLanguageModel({
+                providerId: AGY_PROVIDER_ID,
+                provider: 'antigravity',
+                modelId,
+                runner,
+                cwd: defaultCwd(),
+              }),
           }
         } else if (matchesPackage(event.package, KIRO_SDK_PACKAGE)) {
           event.sdk = {
             languageModel: (modelId: string) =>
-              createAcpLanguageModel({ providerId: KIRO_PROVIDER_ID, provider: 'kiro', modelId, runner }),
+              createAcpLanguageModel({
+                providerId: KIRO_PROVIDER_ID,
+                provider: 'kiro',
+                modelId,
+                runner,
+                cwd: defaultCwd(),
+              }),
           }
         }
       })
@@ -248,6 +260,7 @@ export function createOpenCodePlugin(pluginOptions: OpenCodeBridgePluginOptions 
             provider: 'antigravity',
             modelId: String(event.model.modelID),
             runner,
+            cwd: defaultCwd(),
           })
         } else if (providerId === KIRO_PROVIDER_ID) {
           event.language = createAcpLanguageModel({
@@ -255,6 +268,7 @@ export function createOpenCodePlugin(pluginOptions: OpenCodeBridgePluginOptions 
             provider: 'kiro',
             modelId: String(event.model.modelID),
             runner,
+            cwd: defaultCwd(),
           })
         }
       })

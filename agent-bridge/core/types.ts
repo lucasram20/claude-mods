@@ -80,18 +80,26 @@ export type PermissionDecision =
   | { outcome: 'selected'; optionId: string; rememberForSession?: boolean }
   | { outcome: 'cancelled' }
 
+export interface ToolCallDiff {
+  path: string
+  oldText?: string
+  newText?: string
+}
+
 export type TurnEvent =
   | { type: 'text'; text: string }
   | { type: 'thought'; text: string }
   | {
       type: 'tool_call'
       toolCallId: string
+      name?: string
       title: string
       kind?: string
       status?: string
       input?: Record<string, unknown>
       output?: string
       locations?: readonly string[]
+      diffs?: readonly ToolCallDiff[]
       isError?: boolean
     }
   | { type: 'plan'; entries: readonly PlanEntry[] }
@@ -113,12 +121,14 @@ export interface TurnRequest {
 
 export interface RecordedToolCall {
   id: string
+  name?: string
   title: string
   kind?: string
   status?: string
   input?: Record<string, unknown>
   output?: string
   locations?: readonly string[]
+  diffs?: readonly ToolCallDiff[]
   isError?: boolean
 }
 

@@ -4,12 +4,20 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { createPiExtension, PI_AGY_PROVIDER, PI_KIRO_PROVIDER } from '../pi/index.ts'
+import {
+  buildPiToolBlockPayload,
+  PI_TOOL_BLOCK_CUSTOM_TYPE,
+  renderPiToolBlocksMessage,
+  type PiToolBlockDetails,
+} from '../pi/tool-renderer.ts'
 import type {
   PiCommandOptions,
   PiCustomMessage,
   PiExtensionAPI,
   PiExtensionContext,
+  PiMessageRenderer,
   PiProviderConfig,
+  PiTheme,
 } from '../pi/types.ts'
 
 const FAKE_AGY = [process.execPath, join(import.meta.dirname, 'fixtures', 'fake-agy.mjs')] as const
@@ -26,7 +34,9 @@ function setupPi(context: TestContext) {
 
   const providers = new Map<string, PiProviderConfig>()
   const commands = new Map<string, PiCommandOptions>()
+  const renderers = new Map<string, PiMessageRenderer<unknown>>()
   const messages: { message: PiCustomMessage; triggerTurn?: boolean }[] = []
+  const widgets: { key: string; content: string[] | undefined }[] = []
   const startHandlers: ((event: { reason?: string }, ctx: PiExtensionContext) => Promise<void> | void)[] = []
   const shutdownHandlers: (() => Promise<void> | void)[] = []
   const notices: string[] = []
@@ -44,6 +54,9 @@ function setupPi(context: TestContext) {
     },
     registerCommand: (name, options) => {
       commands.set(name, options)
+    },
+    registerMessageRenderer: (customType, renderer) => {
+      renderers.set(customType, renderer as PiMessageRenderer<unknown>)
     },
     sendMessage: (message, options) => {
       messages.push({ message, triggerTurn: options?.triggerTurn })
@@ -85,13 +98,18 @@ function setupPi(context: TestContext) {
         notices.push(message)
       },
       setStatus: () => undefined,
+      setWidget: (key, content) => {
+        widgets.push({ key, content })
+      },
     },
   })
 
   return {
     providers,
     commands,
+    renderers,
     messages,
+    widgets,
     notices,
     startHandlers,
     shutdownHandlers,
@@ -121,7 +139,8 @@ test('Pi extension registers agy-acp and kiro-acp as first-class model providers
 })
 
 test('Pi /agy-login and /kiro-login populate /model catalogs and stream turns natively via streamSimple', async (context) => {
-  const { providers, commands, startHandlers, makeCtx, setSelect } = setupPi(context)
+  const { providers, commands, renderers, messages, widgets, startHandlers, makeCtx, setSelect } = setupPi(context)
+  assert.equal(renderers.has(PI_TOOL_BLOCK_CUSTOM_TYPE), true)
   const ctx = makeCtx(true)
   for (const h of startHandlers) await h({ reason: 'startup' }, ctx)
 
@@ -171,9 +190,16 @@ test('Pi /agy-login and /kiro-login populate /model catalogs and stream turns na
     .map((b) => b.thinking)
     .join('')
   assert.match(agyText, /agy\[gemini-4-carbon\/xhigh\/allow_once\]: __ASK_EXEC__/)
-  assert.match(agyThinking, /Thinking on gemini-4-carbon/)
-  assert.match(agyThinking, /README lines: 42/)
+  assert.equal(agyThinking, 'Thinking on gemini-4-carbon')
   assert.equal(agyFinal.usage.input, 120)
+  // Tool calls are emitted as dedicated Pi tool-block messages (not mixed into thinking blocks), and live widget clears.
+  const agyToolMsg = messages.find((m) => m.message.customType === PI_TOOL_BLOCK_CUSTOM_TYPE)
+  assert.ok(agyToolMsg, 'Expected structured agent-bridge-tools message after turn with tool calls')
+  assert.equal(agyToolMsg.triggerTurn, false)
+  const agyToolDetails = agyToolMsg.message.details as PiToolBlockDetails
+  assert.equal(agyToolDetails.tools[0]?.normalized.toolName, 'read')
+  assert.equal(agyToolDetails.tools[0]?.output, 'README lines: 42')
+  assert.equal(widgets.at(-1)?.content, undefined, 'Live activity widget clears after turn finishes')
 
   // Stream a Kiro ACP v3 turn through Pi's provider streamSimple.
   const kiroStream = kiroProvider.streamSimple!(
@@ -192,8 +218,11 @@ test('Pi /agy-login and /kiro-login populate /model catalogs and stream turns na
     .map((b) => b.thinking)
     .join('')
   assert.match(kiroText, /model=claude-sonnet-5\.5,effort=max,autopilot=off/)
-  assert.match(kiroThinking, /Kiro thinking on claude-sonnet-5\.5/)
-  assert.match(kiroThinking, /Scanned 3 files/)
+  assert.equal(kiroThinking, 'Kiro thinking on claude-sonnet-5.5 (max)')
+  const kiroToolMsgs = messages.filter((m) => m.message.customType === PI_TOOL_BLOCK_CUSTOM_TYPE)
+  assert.equal(kiroToolMsgs.length, 2)
+  const kiroDetails = kiroToolMsgs[1]?.message.details as PiToolBlockDetails
+  assert.equal(kiroDetails.tools[0]?.output, 'Scanned 3 files')
 
   // Disconnect both providers via /agy-logout and /kiro-logout.
   await commands.get('agy-logout')!.handler('', ctx)
@@ -217,4 +246,73 @@ test('Pi built-in /login oauth flow works for isolated Antigravity without stori
   assert.match(authUrls[0] ?? '', /accounts\.google\.com/)
   assert.equal(creds.access, 'agy-acp-isolated')
   assert.equal(providers.get(PI_AGY_PROVIDER)?.models?.length, 3)
+})
+
+test('Pi custom tool-block renderer formats shell cards, explored read groups, generic tools, and todos cleanly', () => {
+  const payload = buildPiToolBlockPayload(
+    'antigravity',
+    [
+      {
+        id: 'c1',
+        name: 'run_command',
+        kind: 'execute',
+        title: 'echo hello',
+        status: 'completed',
+        input: { CommandLine: 'Get-Content README.md' },
+        output: '# Demo project\nLine 2',
+      },
+      {
+        id: 'c2',
+        name: 'read_file',
+        kind: 'read',
+        title: 'Read a.ts',
+        status: 'completed',
+        input: { Path: '/repo/src/a.ts' },
+      },
+      {
+        id: 'c3',
+        name: 'read_file',
+        kind: 'read',
+        title: 'Read b.ts',
+        status: 'completed',
+        input: { Path: '/repo/src/b.ts' },
+      },
+      {
+        id: 'c4',
+        name: 'search',
+        kind: 'other',
+        title: 'search',
+        status: 'completed',
+        input: { query: 'session', limit: 100 },
+        output: 'found 4 matches',
+      },
+    ],
+    [{ content: 'Verify blocks', status: 'completed' }],
+    '/repo',
+  )
+
+  const theme: PiTheme = {
+    fg: (_c, t) => t,
+    bg: (_c, t) => t,
+    bold: (t) => t,
+  }
+  const comp = renderPiToolBlocksMessage(
+    { customType: PI_TOOL_BLOCK_CUSTOM_TYPE, content: payload.content, display: true, details: payload.details },
+    { expanded: false, outputPad: 1 },
+    theme,
+  )
+  assert.ok(comp)
+  const lines = comp.render(80)
+  const joined = lines.join('\n')
+  assert.match(joined, /- 1 command, 2 reads, 1 tool/)
+  assert.match(joined, /\$ Get-Content README\.md/)
+  assert.match(joined, /# Demo project/)
+  assert.match(joined, /→ Explored: 2 reads/)
+  assert.match(joined, /→ Read src[\\/]a\.ts/)
+  assert.match(joined, /✓ search \[query=session, limit=100\]/)
+  assert.match(joined, /# Todos/)
+  assert.match(joined, /\[✓\] Verify blocks/)
+  for (const line of lines) {
+    assert.ok(line.length <= 80, `Line exceeded width 80: ${line.length} ("${line}")`)
+  }
 })

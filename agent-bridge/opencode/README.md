@@ -53,7 +53,8 @@ opencode reload
 
 - **Kiro (`kiro-acp/*`)**: appears automatically using your already-installed `kiro-cli` login (`kiro-cli whoami`), including real context windows and per-model effort variants (e.g., `claude-haiku-5.5`, `claude-sonnet-5.5`, `claude-opus-5.5`, `gpt-5.6-*`, `grok-4.7`, `kimi-k3`).
 - **Antigravity (`agy-acp/*`)**: run `/agy-login` once to sign in to the isolated profile (`~/.agent-bridge/antigravity`), then select any `agy-acp/*` model in `/models` with exact per-model `thought_level` variants.
-- Thinking/thought chunks stream as native OpenCode reasoning blocks, ACP tool calls & outputs render as native provider-executed tool cards, and token usage populates OpenCode's turn usage.
+- **Auto-discovered OpenCode plugin**: installs into `~/.config/opencode/plugins/agent-bridge/` (and cleans up any legacy `opencode.json` entry) so external tools that rewrite `opencode.json` (such as Larp or provider installers) never disable Agent Bridge.
+- Thinking/thought chunks stream as native OpenCode reasoning blocks (`Thinking` / `Thought`), ACP tool calls map onto OpenCode's native `shell` (`$ command`), `read`/`glob`/`grep`/`webfetch`/`websearch` (`→ Explored: ...`), `write`/`edit`, `todowrite` (`# Todos`), and generic tool rows with clean deduplicated outputs and activity summaries (`- N commands, M tools`).
 
 ### 2. Native OpenCode CLI TUI Commands (Slash Menu & Command Palette)
 

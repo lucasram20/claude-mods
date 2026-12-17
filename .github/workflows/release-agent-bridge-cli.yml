@@ -189,8 +189,8 @@ jobs:
           \`\`\`
 
           ### What's Included
-          - Interactive Ink TUI installer (\`agent-bridge\`) with live step-by-step loader, automatic version/update detection, and safe config backups for OpenCode (\`opencode.json\`) and Pi (\`settings.json\`)
-          - Native first-class \`agy-acp/*\` and \`kiro-acp/*\` model providers with per-model effort levels, native thinking/thought blocks, tool outputs, and token usage
+          - Interactive Ink TUI installer (\`agent-bridge\`) with live step-by-step loader, automatic version/update detection, auto-discovered OpenCode plugin install (\`~/.config/opencode/plugins/agent-bridge/\`, safe alongside Larp and other external \`opencode.json\` writers), and safe Pi \`settings.json\` backups
+          - Native first-class \`agy-acp/*\` and \`kiro-acp/*\` model providers with per-model effort levels, pure thinking/thought blocks, native tool cards (\`$\` shell cards, \`→ Explored\` read/search groups, edits, \`# Todos\`, activity summaries), and token usage
           - Isolated Google Antigravity CLI profile (\`~/.agent-bridge/antigravity\`) that never touches your main terminal \`agy\` login
           - Reuses your existing \`kiro-cli\` login
           - Built-in account disconnect (\`/agy-logout\`, \`/kiro-logout\`, and CLI disconnect menu)

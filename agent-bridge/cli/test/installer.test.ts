@@ -8,6 +8,7 @@ import {
   compareSemver,
   inspectHostConfigs,
   installAgentBridge,
+  installOpenCodeAutoPlugin,
   patchOpenCodeConfig,
   patchPiSettings,
   readVersionStamp,
@@ -60,13 +61,14 @@ test('installs ONLY agent-bridge runtime (core/opencode/pi) and safely patches O
   assert.equal(existsSync(join(res.runtimeDir, 'better-diff')), false)
   assert.equal(existsSync(join(res.runtimeDir, 'server')), false)
 
-  // OpenCode config preserved + backed up.
-  assert.equal(existsSync(`${paths.opencodeConfigPath}.bak-pre-agent-bridge`), true)
+  // OpenCode installs as an auto-discovered directory plugin under ~/.config/opencode/plugins/agent-bridge/
+  // and leaves opencode.json untouched (immune to Larp/provider scripts overwriting opencode.json).
+  assert.equal(existsSync(join(paths.opencodePluginDir, 'package.json')), true)
+  assert.equal(existsSync(join(paths.opencodePluginDir, 'index.ts')), true)
+  assert.equal(existsSync(join(paths.opencodePluginDir, 'tui.ts')), true)
   const oc = JSON.parse(readFileSync(paths.opencodeConfigPath, 'utf8')) as { theme: string; plugins: string[] }
   assert.equal(oc.theme, 'dark')
-  assert.equal(oc.plugins[0], 'existing-plugin')
-  assert.equal(oc.plugins.length, 2)
-  assert.match(oc.plugins[1]!, /\/runtime\/opencode$/)
+  assert.deepEqual(oc.plugins, ['existing-plugin'])
 
   // Pi settings preserved + backed up.
   assert.equal(existsSync(`${paths.piSettingsPath}.bak-pre-agent-bridge`), true)
@@ -80,25 +82,74 @@ test('installs ONLY agent-bridge runtime (core/opencode/pi) and safely patches O
   await installAgentBridge('all', paths, { reloadOpenCode: false })
   const ocSecond = JSON.parse(readFileSync(paths.opencodeConfigPath, 'utf8')) as { plugins: string[] }
   const piSecond = JSON.parse(readFileSync(paths.piSettingsPath, 'utf8')) as { packages: string[] }
-  assert.equal(ocSecond.plugins.length, 2)
+  assert.deepEqual(ocSecond.plugins, ['existing-plugin'])
   assert.equal(piSecond.packages.length, 2)
 
-  // Host inspection detects both installations.
+  // Host inspection detects both installations (and OpenCode stays installed even if Larp overwrites opencode.json!).
+  writeFileSync(paths.opencodeConfigPath, JSON.stringify({ providers: { larp: { name: 'Larp' } } }, null, 2), 'utf8')
   const state = inspectHostConfigs(paths)
   assert.equal(state.opencodeConfig.installed, true)
+  assert.equal(state.opencodeConfig.installMode, 'directory')
   assert.equal(state.piConfig.installed, true)
 
-  // Uninstalling removes ONLY Agent Bridge entries and keeps existing user plugins/packages intact.
+  // Uninstalling removes ONLY Agent Bridge and keeps Larp/existing user plugins/packages intact.
   const un = await uninstallAgentBridge('all', paths, { removeRuntime: true, reloadOpenCode: false })
   assert.equal(un.opencode?.removed, true)
   assert.equal(un.pi?.removed, true)
   assert.equal(un.runtimeRemoved, true)
+  assert.equal(existsSync(paths.opencodePluginDir), false)
   assert.equal(existsSync(paths.runtimeDir), false)
 
-  const ocAfter = JSON.parse(readFileSync(paths.opencodeConfigPath, 'utf8')) as { plugins: string[] }
+  const ocAfter = JSON.parse(readFileSync(paths.opencodeConfigPath, 'utf8')) as { providers: { larp: { name: string } } }
   const piAfter = JSON.parse(readFileSync(paths.piSettingsPath, 'utf8')) as { packages: string[] }
-  assert.deepEqual(ocAfter.plugins, ['existing-plugin'])
+  assert.equal(ocAfter.providers.larp.name, 'Larp')
   assert.deepEqual(piAfter.packages, ['npm:some-other-pkg'])
+})
+
+test('migrates legacy opencode.json plugin entry to auto-discovered plugins/agent-bridge without duplicates', async (context) => {
+  const { paths } = makeSandbox(context)
+  mkdirSync(join(paths.homeDir, '.config', 'opencode'), { recursive: true })
+  writeFileSync(
+    paths.opencodeConfigPath,
+    JSON.stringify({
+      providers: { larp: { name: 'Larp' }, explabs: { name: 'Explabs' } },
+      plugins: ['existing-plugin', 'C:/Users/demo/.agent-bridge/runtime/opencode'],
+    }),
+    'utf8',
+  )
+
+  // Inspect detects legacy-config install.
+  const before = inspectHostConfigs(paths)
+  assert.equal(before.opencodeConfig.installed, true)
+  assert.equal(before.opencodeConfig.installMode, 'legacy-config')
+
+  // Installing/updating migrates to auto-discovered directory plugin and strips legacy opencode.json entry.
+  const migrated = await updateInstalledAgentBridge('0.1.2', paths, { reloadOpenCode: false })
+  assert.equal(migrated.status, 'updated')
+  assert.deepEqual(migrated.targets, ['opencode'])
+  assert.equal(existsSync(join(paths.opencodePluginDir, 'package.json')), true)
+  assert.equal(existsSync(`${paths.opencodeConfigPath}.bak-pre-agent-bridge`), true)
+
+  const oc = JSON.parse(readFileSync(paths.opencodeConfigPath, 'utf8')) as {
+    providers: Record<string, unknown>
+    plugins: string[]
+  }
+  assert.deepEqual(Object.keys(oc.providers).sort(), ['explabs', 'larp'])
+  assert.deepEqual(oc.plugins, ['existing-plugin'])
+
+  const after = inspectHostConfigs(paths)
+  assert.equal(after.opencodeConfig.installed, true)
+  assert.equal(after.opencodeConfig.installMode, 'directory')
+
+  // Explicit helper call also keeps package.json valid.
+  installOpenCodeAutoPlugin(paths.opencodePluginDir, join(paths.runtimeDir, 'opencode'), paths.opencodeConfigPath, '0.1.2')
+  const manifest = JSON.parse(readFileSync(join(paths.opencodePluginDir, 'package.json'), 'utf8')) as {
+    version: string
+    exports: Record<string, string>
+  }
+  assert.equal(manifest.version, '0.1.2')
+  assert.equal(manifest.exports['.'], './index.ts')
+  assert.equal(manifest.exports['./tui'], './tui.ts')
 })
 
 test('replaces older relative repo paths cleanly when upgrading to runtime install', (context) => {

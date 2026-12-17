@@ -6,7 +6,7 @@
 
 Brings **Google Antigravity CLI** (`agy acp`, isolated profile) and **Kiro CLI** (`kiro-cli acp --agent-engine=v3 --auth-method=cli`) directly into **OpenCode** and **Pi** as **first-class ACP model providers** (`agy-acp/*` and `kiro-acp/*`) with native CLI TUI dialogs — matching how [T3 Code](https://github.com/pingdotgg/t3code) runs each vendor's ACP runtime. The existing Claude Code MCP plugin lives alongside them in [`server/`](server/README.md).
 
-- **Not subagent tools**: pick `agy-acp/*` or `kiro-acp/*` directly in OpenCode's `/models` or Pi's `/model` picker with per-model effort levels, native thinking/thought blocks, tool outputs, token usage, and account disconnect.
+- **Not subagent tools**: pick `agy-acp/*` or `kiro-acp/*` directly in OpenCode's `/models` or Pi's `/model` picker with per-model effort levels, native thinking/thought blocks, native tool cards (`$ command`, `→ Explored: N reads`, edits, `# Todos`, activity summaries), token usage, and account disconnect.
 - **Antigravity (`agy acp`)** runs in its own isolated profile (`~/.agent-bridge/antigravity`, or `$AGENT_BRIDGE_HOME/antigravity`) kept completely apart from your main terminal `agy` login.
 - **Kiro (`kiro-cli acp`)** uses your already-installed `kiro-cli` login via `--auth-method=cli` without reading or exporting tokens.
 
@@ -51,6 +51,7 @@ agent-bridge/
 │   ├── permissions.ts         # 4-mode policy + workspace containment + Kiro/agy guards
 │   ├── profile.ts             # Isolated ~/.agent-bridge/antigravity + browser helper
 │   ├── session-runner.ts      # Warm ACP session pool, streaming & AbortSignal cancel
+│   ├── tool-normalize.ts      # Native OpenCode/Pi tool-block & plan normalizer
 │   ├── types.ts               # Shared ACP & provider contracts
 │   └── providers/
 │       ├── antigravity.ts     # T3-aligned isolated `agy acp` provider

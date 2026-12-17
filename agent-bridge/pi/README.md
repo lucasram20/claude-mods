@@ -49,7 +49,8 @@ pi -e ./agent-bridge/pi/index.ts
 
 - **Kiro (`kiro-acp/*`)**: appears automatically using your already-installed `kiro-cli` login (`kiro-cli whoami`) with real context windows and exact per-model `thinkingLevelMap` support (e.g., `claude-haiku-5.5`, `claude-sonnet-5.5`, `claude-opus-5.5`, `gpt-5.6-*`, `grok-4.7`, `kimi-k3`).
 - **Antigravity (`agy-acp/*`)**: run `/agy-login` (or Pi's built-in `/login` → *Google Antigravity CLI (Isolated ACP Profile)*) once, then select any `agy-acp/*` model in `/model` with exact per-model `thinkingLevelMap` tiers.
-- Pi's **Shift+Tab** reasoning selector cycles only the real effort tiers each model supports, and thinking chunks, tool activity/outputs, and token usage stream natively into Pi's assistant message.
+- Pi's **Shift+Tab** reasoning selector cycles only the real effort tiers each model supports.
+- Thinking/thought chunks stay in Pi's native collapsible thinking blocks, live tool activity streams in a widget while a turn runs, and completed tools/plans render as native expandable Pi tool blocks (`$ command` cards, `→ Explored: N reads` groups, edits, `# Todos`, and `Ctrl+O` expand/collapse).
 
 ### 2. Native Pi TUI Commands
 

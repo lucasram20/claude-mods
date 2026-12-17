@@ -44,7 +44,7 @@ Every platform installer script shows live step-by-step progress (`[1/4]`–`[4/
 | Command | Description |
 | --- | --- |
 | `agent-bridge` | Launch the interactive Ink TUI with live step-by-step environment checks, install/update wizard, isolated Antigravity sign-in, Kiro sign-in, disconnect, and uninstall |
-| `agent-bridge --install [all\|opencode\|pi]` | Non-interactive install & safe config patching (creates `.bak-pre-agent-bridge` backups first) |
+| `agent-bridge --install [all\|opencode\|pi]` | Non-interactive install: auto-discovered OpenCode plugin (`~/.config/opencode/plugins/agent-bridge/`, safe alongside Larp/external `opencode.json` writers) & Pi settings backup/patch |
 | `agent-bridge --update [--force]` | Detects installed OpenCode / Pi plugin(s) and updates only if a newer version is available (skips if already up to date) |
 | `agent-bridge --uninstall [all\|opencode\|pi]` | Removes only Agent Bridge entries from OpenCode / Pi configs |
 | `agent-bridge --status [--json]` | Prints detected OpenCode, Pi, Antigravity & Kiro status and installed version |
@@ -54,7 +54,7 @@ Every platform installer script shows live step-by-step progress (`[1/4]`–`[4/
 
 | Variable | Description |
 | --- | --- |
-| `AGENT_BRIDGE_VERSION` | Pin a specific release tag (e.g. `agent-bridge-v0.1.1`) |
+| `AGENT_BRIDGE_VERSION` | Pin a specific release tag (e.g. `agent-bridge-v0.1.2`) |
 | `AGENT_BRIDGE_HOME` | Override install/profile folder (default: `~/.agent-bridge`) |
 | `AGENT_BRIDGE_FORCE=1` | Force re-download and reinstall even when already on the latest version |
 | `AGENT_BRIDGE_NO_LAUNCH=1` | Install/update the CLI without launching the interactive Ink TUI afterwards |

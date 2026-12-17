@@ -2,7 +2,15 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { BRIDGE_VERSION, createAgentBridge, type AgentBridgeOptions } from '../core/bridge.ts'
 import { bridgeHomeDir, openInBrowser } from '../core/profile.ts'
-import { isPermissionMode, type ModelOption, type PermissionMode, type ProviderId, type ProviderStatus } from '../core/types.ts'
+import {
+  isPermissionMode,
+  type ModelOption,
+  type PermissionMode,
+  type PlanEntry,
+  type ProviderId,
+  type ProviderStatus,
+} from '../core/types.ts'
+import { normalizeAcpToolCall, normalizePlanTodos } from '../core/tool-normalize.ts'
 import {
   createPiPermissionHandler,
   openPiControlPanel,
@@ -12,6 +20,14 @@ import {
   runPiKiroLogout,
 } from './bridge-ui.ts'
 import { extractLatestPiUserPrompt, PiEventWriter } from './stream.ts'
+import {
+  buildPiToolBlockPayload,
+  formatPiLiveActivityWidget,
+  PI_TOOL_BLOCK_CUSTOM_TYPE,
+  renderPiToolBlocksMessage,
+  type PiToolBlockDetails,
+  type PiToolBlockEntry,
+} from './tool-renderer.ts'
 import type {
   PiExtensionAPI,
   PiExtensionContext,
@@ -105,26 +121,6 @@ function toPiModel(option: ModelOption, api: string): PiProviderModelConfig {
   }
 }
 
-function formatPiToolSummary(event: {
-  title: string
-  status?: string
-  input?: Record<string, unknown>
-  output?: string
-  locations?: readonly string[]
-}): string {
-  const status = event.status ? ` (${event.status})` : ''
-  const target = event.locations?.[0] ?? (typeof event.input?.path === 'string' ? event.input.path : undefined)
-  const cmd = typeof event.input?.command === 'string'
-    ? event.input.command
-    : typeof event.input?.CommandLine === 'string'
-      ? event.input.CommandLine
-      : undefined
-  const detail = cmd ? ` — \`${cmd.slice(0, 120)}\`` : target ? ` — ${target}` : ''
-  const output = event.output?.trim()
-  const snippet = output ? `\n${output.slice(0, 1_500)}${output.length > 1_500 ? '\n…' : ''}` : ''
-  return `\n[Tool] ${event.title}${detail}${status}${snippet}\n`
-}
-
 function loadState(file: string): PersistedState {
   try {
     if (!existsSync(file)) return { antigravity: [], kiro: [], permissionMode: 'supervised' }
@@ -209,13 +205,26 @@ export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {
       const target = provider === 'antigravity' ? bridge.antigravity : bridge.kiro
       const sessionKey = `${options?.sessionId ?? 'default'}:${provider}`
       const existingSessionId = boundSessions.get(sessionKey)
-      const seenTools = new Set<string>()
+      const turnCwd = currentCtx?.cwd || process.cwd()
+      const liveTools = new Map<string, PiToolBlockEntry>()
+      let latestPlan: readonly PlanEntry[] = []
       const effort = resolveEffortForPiModel(model, options?.reasoning)
+
+      const updateLiveWidget = () => {
+        if (!currentCtx?.hasUI || !currentCtx.ui.setWidget) return
+        const lines = formatPiLiveActivityWidget([...liveTools.values()], normalizePlanTodos(latestPlan), turnCwd)
+        currentCtx.ui.setWidget('agent-bridge-activity', lines.length > 0 ? lines : undefined)
+      }
+      const clearLiveWidget = () => {
+        if (currentCtx?.hasUI && currentCtx.ui.setWidget) {
+          currentCtx.ui.setWidget('agent-bridge-activity', undefined)
+        }
+      }
 
       void target
         .runTurn({
           prompt: promptText,
-          cwd: currentCtx?.cwd || process.cwd(),
+          cwd: turnCwd,
           model: model.id,
           ...(effort ? { effort } : {}),
           ...(provider === 'kiro' && state.kiroAgent ? { agent: state.kiroAgent } : {}),
@@ -226,13 +235,18 @@ export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {
             if (event.type === 'thought') {
               writer.thinking(event.text)
             } else if (event.type === 'plan') {
-              const lines = event.entries.map((entry) => `- [${entry.status}] ${entry.content}`)
-              writer.thinking(`\n[Plan]\n${lines.join('\n')}\n`)
+              latestPlan = event.entries
+              updateLiveWidget()
             } else if (event.type === 'tool_call') {
-              const key = `${event.toolCallId}:${event.status ?? ''}:${event.output?.length ?? 0}`
-              if (seenTools.has(key)) return
-              seenTools.add(key)
-              writer.thinking(formatPiToolSummary(event))
+              liveTools.set(event.toolCallId, {
+                id: event.toolCallId,
+                normalized: normalizeAcpToolCall(event, turnCwd),
+                ...(event.status ? { status: event.status } : {}),
+                ...(event.output ? { output: event.output } : {}),
+                ...(event.isError ? { isError: true } : {}),
+                ...(event.diffs ? { diffs: event.diffs } : {}),
+              })
+              updateLiveWidget()
             } else if (event.type === 'usage') {
               writer.setUsage(event.usage)
             } else if (event.type === 'text') {
@@ -243,11 +257,25 @@ export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {
         })
         .then(
           (result) => {
+            clearLiveWidget()
             boundSessions.set(sessionKey, result.sessionId)
             writer.setUsage(result.usage)
+            if (result.toolCalls.length > 0 || latestPlan.length > 0) {
+              const payload = buildPiToolBlockPayload(provider, result.toolCalls, latestPlan, turnCwd)
+              pi.sendMessage<PiToolBlockDetails>(
+                {
+                  customType: PI_TOOL_BLOCK_CUSTOM_TYPE,
+                  content: payload.content,
+                  display: true,
+                  details: payload.details,
+                },
+                { triggerTurn: false },
+              )
+            }
             writer.done('stop')
           },
           (error: unknown) => {
+            clearLiveWidget()
             if (existingSessionId && boundSessions.get(sessionKey) === existingSessionId) {
               boundSessions.delete(sessionKey)
             }
@@ -378,6 +406,9 @@ export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {
       )
       saveState(stateFile, state)
     }
+
+    // Register native Pi renderer for ACP tool calls & plans (shell cards, explored groups, diffs, todos).
+    pi.registerMessageRenderer?.(PI_TOOL_BLOCK_CUSTOM_TYPE, renderPiToolBlocksMessage)
 
     // Register both first-class ACP model providers immediately so cached models show up in /model.
     registerAntigravityProvider()
