@@ -158,9 +158,35 @@ function readThinkingInfo(configOptions: readonly AcpConfigOption[]): ModelThink
   }
 }
 
+/**
+ * Known model specs that `agy acp` does not advertise in `configOptions`
+ * (verified against Google Gemini Helium specs and live `agy acp` `thought_level` responses).
+ */
+const KNOWN_AGY_MODELS: Readonly<
+  Record<
+    string,
+    {
+      contextWindow?: number
+      maxOutputTokens?: number
+      effortLevels?: readonly string[]
+      defaultEffort?: string
+      supportsVision?: boolean
+    }
+  >
+> = {
+  'gemini-helium': {
+    contextWindow: 1_048_576,
+    maxOutputTokens: 65_536,
+    effortLevels: ['low', 'medium', 'high', 'xhigh'],
+    defaultEffort: 'high',
+    supportsVision: true,
+  },
+}
+
 function extractModels(
   configOptions: readonly AcpConfigOption[],
   perModelThinking?: ReadonlyMap<string, ModelThinkingInfo>,
+  supportsImagePrompts = false,
 ): {
   models: ModelOption[]
   defaultModel?: string
@@ -170,18 +196,26 @@ function extractModels(
   const defaultModel = typeof modelOpt?.currentValue === 'string' ? modelOpt.currentValue : undefined
 
   const models: ModelOption[] = flattenSelectOptions(modelOpt).map((entry) => {
+    const spec = KNOWN_AGY_MODELS[entry.value]
     const observed = perModelThinking?.has(entry.value)
       ? perModelThinking.get(entry.value)!
       : entry.value === defaultModel || !perModelThinking
         ? fallbackThinking
         : {}
+    const effortLevels =
+      observed.effortLevels && observed.effortLevels.length > 0 ? observed.effortLevels : spec?.effortLevels
+    const defaultEffort = observed.defaultEffort ?? spec?.defaultEffort
+    const hasVision = Boolean(spec?.supportsVision || supportsImagePrompts)
     return {
       id: entry.value,
       name: entry.name || entry.value,
       ...(entry.description ? { description: entry.description } : {}),
       ...(entry.value === defaultModel ? { isDefault: true } : {}),
-      ...(observed.effortLevels && observed.effortLevels.length > 0 ? { effortLevels: observed.effortLevels } : {}),
-      ...(observed.defaultEffort ? { defaultEffort: observed.defaultEffort } : {}),
+      ...(effortLevels && effortLevels.length > 0 ? { effortLevels } : {}),
+      ...(defaultEffort ? { defaultEffort } : {}),
+      ...(spec?.contextWindow ? { contextWindow: spec.contextWindow } : {}),
+      ...(spec?.maxOutputTokens ? { maxOutputTokens: spec.maxOutputTokens } : {}),
+      ...(hasVision ? { input: ['text', 'image'] as const } : {}),
     }
   })
   return { models, ...(defaultModel ? { defaultModel } : {}) }
@@ -227,7 +261,7 @@ export function createAntigravityProvider(options: AntigravityProviderOptions = 
     cwd: string
     onNotification?: (method: string, params: unknown) => void
     onRequest?: (method: string, params: unknown) => Promise<unknown>
-  }): Promise<{ client: AcpClient; version?: string }> => {
+  }): Promise<{ client: AcpClient; version?: string; supportsImagePrompts: boolean }> => {
     const run = prepareRun(input.cwd)
     const client = await startAcpClient(program, [...prefix, ...buildAntigravityArgs(profileDir)], {
       ...run,
@@ -247,8 +281,12 @@ export function createAntigravityProvider(options: AntigravityProviderOptions = 
       if (initialized.error) {
         throw new Error(explainRpc(initialized.error))
       }
-      const version = (initialized.result as { agentInfo?: { version?: string } } | undefined)?.agentInfo?.version
-      return { client, ...(version ? { version } : {}) }
+      const initResult = initialized.result as
+        | { agentInfo?: { version?: string }; agentCapabilities?: { promptCapabilities?: { image?: boolean } } }
+        | undefined
+      const version = initResult?.agentInfo?.version
+      const supportsImagePrompts = initResult?.agentCapabilities?.promptCapabilities?.image === true
+      return { client, ...(version ? { version } : {}), supportsImagePrompts }
     } catch (error) {
       await client.close()
       throw error
@@ -341,10 +379,12 @@ export function createAntigravityProvider(options: AntigravityProviderOptions = 
       }
       let client: AcpClient
       let version: string | undefined
+      let supportsImagePrompts = false
       try {
         const opened = await openAndInitialize({ cwd: profileDir })
         client = opened.client
         version = opened.version
+        supportsImagePrompts = opened.supportsImagePrompts
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
           return { ...base, installed: false, issue: missingError().message }
@@ -390,7 +430,7 @@ export function createAntigravityProvider(options: AntigravityProviderOptions = 
           }
           await client.request('session/close', { sessionId }, waits.reply).catch(() => undefined)
         }
-        const { models, defaultModel } = extractModels(configOptions, perModelThinking)
+        const { models, defaultModel } = extractModels(configOptions, perModelThinking, supportsImagePrompts)
         return {
           provider: 'antigravity',
           installed: true,

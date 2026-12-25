@@ -86,3 +86,13 @@ jobs:
 
       - name: Validate the Claude Code plugin
         run: claude plugin validate ./agent-bridge
+
+      - name: Test zero-token Claude Code mod hooks
+        run: |
+          # claude plugin test scans all *.test.ts under dir, so isolate hooks/ in a temp plugin dir
+          tmp_mod="$(mktemp -d)"
+          mkdir -p "$tmp_mod/.claude-plugin" "$tmp_mod/hooks"
+          cp agent-bridge/.claude-plugin/plugin.json "$tmp_mod/.claude-plugin/plugin.json"
+          cp agent-bridge/hooks/hooks.json agent-bridge/hooks/register.ts agent-bridge/hooks/register.test.ts "$tmp_mod/hooks/"
+          claude plugin test "$tmp_mod"
+          rm -rf "$tmp_mod"

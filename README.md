@@ -23,7 +23,7 @@ Click any mod below to open its dedicated guide and install instructions.
 | 🔀 [**better-diff**](better-diff/README.md) | ![Claude Code](https://img.shields.io/badge/Claude%20Code-D97706?style=flat-square&logo=anthropic&logoColor=white) | Side-by-side split diff for `Edit` and `Write` results with line numbers and syntax highlighting | [Guide](better-diff/README.md#install) |
 | 🌉 [**agent-bridge / opencode**](agent-bridge/opencode/README.md) | ![OpenCode](https://img.shields.io/badge/OpenCode-111827?style=flat-square&logo=terminal&logoColor=white) | Unified `agy-acp` (isolated), `kiro-acp` (v3, incl. `claude-sonnet-5.6` efforts) & `claude-acp` (`stream-json`) model providers in `/models`, effort levels, thinking/tool blocks & TUI dialogs | [CLI Installer](agent-bridge/cli/README.md#quick-install--update) |
 | 🧩 [**agent-bridge / pi**](agent-bridge/pi/README.md) | ![Pi](https://img.shields.io/badge/Pi-7C3AED?style=flat-square&logo=terminal&logoColor=white) | Unified `agy-acp` (isolated), `kiro-acp` (v3, incl. `claude-sonnet-5.6` efforts) & `claude-acp` (`stream-json`) model providers in `/model`, Shift+Tab effort levels, thinking blocks & `/login` | [CLI Installer](agent-bridge/cli/README.md#quick-install--update) |
-| 🔌 [**agent-bridge / claude**](agent-bridge/claude/README.md) | ![Claude Code](https://img.shields.io/badge/Claude%20Code-D97706?style=flat-square&logo=anthropic&logoColor=white) | Unified Claude Code MCP plugin backed by shared `core/bridge.ts` (`agy_*` & `kiro_*`, leaves `~/.claude/settings.json` local proxy untouched) | [Guide](agent-bridge/claude/README.md#install) |
+| 🔌 [**agent-bridge / claude**](agent-bridge/claude/README.md) | ![Claude Code](https://img.shields.io/badge/Claude%20Code-D97706?style=flat-square&logo=anthropic&logoColor=white) | Unified Claude Code MCP + zero-token mod commands (`hooks/register.ts`, `isTextDisplayOnly: true`; leaves `~/.claude/settings.json` local proxy untouched) | [Guide](agent-bridge/claude/README.md#install) |
 
 > Overview of the shared ACP architecture & vendor ToS research: [`agent-bridge/README.md`](agent-bridge/README.md) · [`agent-bridge/RESEARCH.md`](agent-bridge/RESEARCH.md)
 
@@ -52,7 +52,7 @@ claude-mods/
 │   ├── opencode/                    # Dedicated OpenCode v2 plugin + README
 │   ├── pi/                          # Dedicated Pi v1.8 extension package + README
 │   ├── claude/                      # Unified Claude Code MCP plugin + README (replaces legacy server/)
-│   ├── commands/                    # Claude Code slash commands (/agy*, /kiro*)
+│   ├── hooks/                       # Zero-token Claude Code mod commands (hooks/register.ts + tests)
 │   └── test/                        # Offline node:test suite (fake-agy, fake-kiro, fake-claude)
 ├── CLAUDE.md                     # Repo conventions, commit rules & CI layout
 └── LICENSE                       # MIT

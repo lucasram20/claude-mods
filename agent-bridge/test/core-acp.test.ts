@@ -80,10 +80,15 @@ test('isolates agy CLI profile and env matching T3 Code, and discovers models wh
   assert.equal(after.defaultModel, 'gemini-4-neon')
   assert.deepEqual(
     after.models?.map((m) => m.id),
-    ['gemini-4-neon', 'gemini-4-carbon', 'claude-sonnet-5.5'],
+    ['gemini-helium', 'gemini-4-neon', 'gemini-4-carbon', 'claude-sonnet-5.5'],
   )
-  assert.deepEqual(after.models?.[0]?.effortLevels, ['low', 'high', 'xhigh'])
-  assert.deepEqual(after.models?.[2]?.effortLevels, ['low', 'medium', 'high'])
+  const helium = after.models?.find((m) => m.id === 'gemini-helium')
+  assert.deepEqual(helium?.effortLevels, ['low', 'medium', 'high', 'xhigh'])
+  assert.equal(helium?.contextWindow, 1_048_576)
+  assert.equal(helium?.maxOutputTokens, 65_536)
+  assert.deepEqual(helium?.input, ['text', 'image'])
+  assert.deepEqual(after.models?.[1]?.effortLevels, ['low', 'high', 'xhigh'])
+  assert.deepEqual(after.models?.[3]?.effortLevels, ['low', 'medium', 'high'])
 
   // Disconnecting removes ONLY the isolated token and transitions status back to signed out.
   const loggedOut = await provider.logout()

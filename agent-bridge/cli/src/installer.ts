@@ -429,7 +429,7 @@ export function syncRuntimeFiles(sourceDir: string, runtimeDir: string, version?
       rmSync(dst, { recursive: true, force: true })
       cpSync(src, dst, { recursive: true })
     }
-    for (const optionalDir of ['claude', '.claude-plugin', 'commands']) {
+    for (const optionalDir of ['claude', '.claude-plugin', 'hooks']) {
       const src = join(resolvedSource, optionalDir)
       const dst = join(resolvedDest, optionalDir)
       if (!existsSync(src)) continue
@@ -456,7 +456,7 @@ export function installOpenCodeAutoPlugin(
   pluginDir: string,
   runtimeOpenCodeDir: string,
   opencodeConfigPath: string,
-  version = '0.1.3',
+  version = '0.1.4',
 ): { configPath: string; pluginPath: string; backupPath?: string } {
   const resolvedPluginDir = resolve(pluginDir)
   const resolvedRuntimeDir = resolve(runtimeOpenCodeDir)

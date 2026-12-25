@@ -17,6 +17,8 @@ export interface ModelOption {
   effortLevels?: readonly string[]
   defaultEffort?: string
   contextWindow?: number
+  maxOutputTokens?: number
+  input?: readonly ('text' | 'image')[]
 }
 
 export interface TurnUsage {

@@ -62,7 +62,7 @@ agent-bridge/
 ├── opencode/                  # OpenCode v2 server provider + native TUI plugin (rpc.ts, tui.ts)
 ├── pi/                        # Installable Pi v1.8 package (providers + stream + native UI)
 ├── claude/                    # Unified Claude Code MCP plugin + guide (replaces legacy server/)
-├── commands/                  # Claude Code slash commands (/agy*, /kiro*)
+├── hooks/                     # Zero-token Claude Code mod commands (hooks/register.ts + tests)
 ├── test/                      # Offline node:test suite (fake-agy, fake-kiro, fake-claude)
 ├── package.json
 └── tsconfig.json

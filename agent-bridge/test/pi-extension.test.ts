@@ -159,11 +159,19 @@ test('Pi /agy-login, /kiro-login and /claude-login populate /model catalogs and 
   const agyProvider = providers.get(PI_AGY_PROVIDER)!
   assert.deepEqual(
     agyProvider.models?.map((m) => m.id),
-    ['gemini-4-neon', 'gemini-4-carbon', 'claude-sonnet-5.5'],
+    ['gemini-helium', 'gemini-4-neon', 'gemini-4-carbon', 'claude-sonnet-5.5'],
   )
-  assert.equal(agyProvider.models?.[0]?.thinkingLevelMap?.xhigh, 'xhigh')
-  assert.equal(agyProvider.models?.[2]?.thinkingLevelMap?.xhigh, null)
-  assert.equal(agyProvider.models?.[2]?.thinkingLevelMap?.medium, 'medium')
+  const agyHelium = agyProvider.models?.[0]
+  assert.equal(agyHelium?.thinkingLevelMap?.low, 'low')
+  assert.equal(agyHelium?.thinkingLevelMap?.medium, 'medium')
+  assert.equal(agyHelium?.thinkingLevelMap?.high, 'high')
+  assert.equal(agyHelium?.thinkingLevelMap?.xhigh, 'xhigh')
+  assert.equal(agyHelium?.contextWindow, 1_048_576)
+  assert.equal(agyHelium?.maxTokens, 65_536)
+  assert.deepEqual(agyHelium?.input, ['text', 'image'])
+  assert.equal(agyProvider.models?.[1]?.thinkingLevelMap?.xhigh, 'xhigh')
+  assert.equal(agyProvider.models?.[3]?.thinkingLevelMap?.xhigh, null)
+  assert.equal(agyProvider.models?.[3]?.thinkingLevelMap?.medium, 'medium')
 
   await commands.get('kiro-login')!.handler('', ctx)
   const kiroProvider = providers.get(PI_KIRO_PROVIDER)!
@@ -296,7 +304,7 @@ test('Pi built-in /login oauth flow works for isolated Antigravity without stori
   assert.equal(authUrls.length, 1)
   assert.match(authUrls[0] ?? '', /accounts\.google\.com/)
   assert.equal(creds.access, 'agy-acp-isolated')
-  assert.equal(providers.get(PI_AGY_PROVIDER)?.models?.length, 3)
+  assert.equal(providers.get(PI_AGY_PROVIDER)?.models?.length, 4)
 })
 
 test('Pi custom tool-block renderer formats shell cards, explored read groups, generic tools, and todos cleanly', () => {

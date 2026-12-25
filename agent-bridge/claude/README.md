@@ -4,9 +4,11 @@
 [![Host](https://img.shields.io/badge/Host-Claude%20Code-D97706?logo=anthropic&logoColor=white)](https://code.claude.com)
 [![Protocol](https://img.shields.io/badge/Protocol-MCP%20%2B%20ACP%20JSON--RPC%202.0-2563EB)](#)
 
-Unified Claude Code MCP plugin (`claude/main.ts`) powered by the exact same `core/` ACP engine used by OpenCode and Pi. Replaces the older standalone `server/` Antigravity-only bridge.
+Unified Claude Code plugin powered by the exact same `core/` ACP engine used by OpenCode and Pi. Replaces the older standalone `server/` bridge **and** replaces prompt-based Markdown commands with zero-token in-process mod commands (`hooks/register.ts` via `$.command.register` + `$.mcp.call` + `isTextDisplayOnly: true`).
 
-> **Safe with custom API / local proxy setups:** Agent Bridge never reads or modifies `~/.claude/settings.json`, `ANTHROPIC_BASE_URL`, or any local proxy configuration.
+> **Zero Claude tokens for slash commands:** `/agy-login`, `/agy-logout`, `/agy`, `/kiro-login`, `/kiro-logout`, `/kiro`, and `/agent-bridge` run directly through the mod hook and print display-only output without calling Opus/Claude or entering Claude's context window.
+>
+> **Safe with custom API / local proxy setups:** Agent Bridge never reads or modifies `~/.claude/settings.json`, `ANTHROPIC_BASE_URL`, or any local proxy configuration. Because Claude Code has no plugin API to register custom ACP providers inside its built-in `/model` picker, Claude Code's `/model` stays untouched.
 
 ## Install
 
@@ -39,6 +41,7 @@ claude plugin install agent-bridge@agent-bridge
 | `/kiro-login` | Check installed `kiro-cli` login or start device-flow sign-in |
 | `/kiro-logout` | Sign out of `kiro-cli` |
 | `/kiro` | Check Kiro status/models (including `claude-sonnet-5.6` efforts) or run a task through `kiro-cli acp` v3 |
+| `/agent-bridge` | Combined Antigravity + Kiro status & quick-action menu (zero Claude tokens) |
 
 ## MCP Tools
 

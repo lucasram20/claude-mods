@@ -72,6 +72,7 @@ const buildConfigOptions = () => {
       type: 'select',
       currentValue: currentModel,
       options: [
+        { value: 'gemini-helium', name: 'Gemini Helium' },
         { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
         { value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
         { value: 'claude-sonnet-5.5', name: 'Claude Sonnet 5.5' },
@@ -79,7 +80,21 @@ const buildConfigOptions = () => {
     },
   ]
   // Mirror real agy 1.5: per-model thinking tiers vary across models.
-  if (currentModel === 'claude-sonnet-5.5') {
+  if (currentModel === 'gemini-helium') {
+    list.push({
+      id: 'thought_level',
+      name: 'Thinking Level',
+      category: 'thought_level',
+      type: 'select',
+      currentValue: currentThought,
+      options: [
+        { value: 'low', name: 'Low' },
+        { value: 'medium', name: 'Medium' },
+        { value: 'high', name: 'High' },
+        { value: 'xhigh', name: 'Extra' },
+      ],
+    })
+  } else if (currentModel === 'claude-sonnet-5.5') {
     list.push({
       id: 'thought_level',
       name: 'Thinking',
@@ -275,7 +290,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       reply({
         result: {
           protocolVersion: 1,
-          agentCapabilities: {},
+          agentCapabilities: { promptCapabilities: { image: true, audio: true, embeddedContext: true } },
           agentInfo: { name: 'Fake Antigravity ACP Server', version: '9.9.9' },
           authMethods: [{ id: 'oauth-personal', name: 'Google' }],
         },

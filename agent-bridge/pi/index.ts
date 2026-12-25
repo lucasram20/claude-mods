@@ -118,10 +118,10 @@ function toPiModel(option: ModelOption, api: string): PiProviderModelConfig {
     api,
     reasoning: Boolean(thinkingLevelMap),
     ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
-    input: ['text'],
+    input: option.input ? [...option.input] : ['text'],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: option.contextWindow ?? 200_000,
-    maxTokens: 32_000,
+    maxTokens: option.maxOutputTokens ?? 32_000,
   }
 }
 

@@ -155,7 +155,7 @@ test('OpenCode registers agy-acp, kiro-acp and claude-acp as first-class model p
   assert.match(agyStart.url, /accounts\.google\.com/)
   const agyDone = (await rpc.agyLoginSubmit!({ code: 'fake-auth-code' }, {})) as { ok: boolean; modelsCount: number }
   assert.equal(agyDone.ok, true)
-  assert.equal(agyDone.modelsCount, 3)
+  assert.equal(agyDone.modelsCount, 4)
 
   // Sign in to Kiro via RPC (triggers provider reload).
   const kiroStart = (await rpc.kiroLoginStart!({}, {})) as { ok: boolean; userCode: string }
@@ -179,6 +179,24 @@ test('OpenCode registers agy-acp, kiro-acp and claude-acp as first-class model p
       .sort(),
     [AGY_PROVIDER_ID, CLAUDE_PROVIDER_ID, KIRO_PROVIDER_ID],
   )
+  const agyEntry = getProviders().find((p) => p.info.id === AGY_PROVIDER_ID) as
+    | {
+        models: {
+          id: string
+          variants?: { id: string }[]
+          limit?: { context: number; output: number }
+          capabilities?: { input: string[] }
+        }[]
+      }
+    | undefined
+  const agyHelium = agyEntry?.models.find((m) => m.id === 'gemini-helium')
+  assert.deepEqual(
+    agyHelium?.variants?.map((v) => v.id),
+    ['low', 'medium', 'high', 'xhigh'],
+  )
+  assert.equal(agyHelium?.limit?.context, 1_048_576)
+  assert.equal(agyHelium?.limit?.output, 65_536)
+  assert.deepEqual(agyHelium?.capabilities?.input, ['text', 'image'])
   const kiroEntry = getProviders().find((p) => p.info.id === KIRO_PROVIDER_ID) as
     | { models: { id: string; variants?: { id: string }[]; limit?: { context: number } }[] }
     | undefined
@@ -364,13 +382,13 @@ test('OpenCode TUI plugin runs native dialog.prompt for /agy-login, /kiro-login 
 
   // Trigger /agy-login in TUI -> opens native dialog.prompt with URL and submits pasted code.
   registeredCommands.get('agy-login')!()
-  for (let i = 0; i < 160 && !toasts.some((t) => /3 models added/.test(t.message)); i += 1) {
+  for (let i = 0; i < 160 && !toasts.some((t) => /4 models added/.test(t.message)); i += 1) {
     await new Promise((resolve) => setTimeout(resolve, 25))
   }
   assert.equal(promptCalls.length, 1)
   assert.match(promptCalls[0]?.description ?? '', /Paste the authorization code/i)
   assert.ok((promptCalls[0]?.description?.length ?? 0) < 200, 'dialog description stays compact so the input field is never pushed off-screen')
-  assert.ok(toasts.some((t) => t.variant === 'success' && /3 models added/.test(t.message)))
+  assert.ok(toasts.some((t) => t.variant === 'success' && /4 models added/.test(t.message)))
 
   // Trigger /kiro-login in TUI -> runs device flow and loads kiro-acp models.
   registeredCommands.get('kiro-login')!()

@@ -52,10 +52,10 @@ function toOpenCodeModel(providerId: string, option: ModelOption): Model.Info {
   return {
     ...base,
     name: option.name || option.id,
-    capabilities: { tools: true, input: ['text'], output: ['text'] },
+    capabilities: { tools: true, input: option.input ? [...option.input] : ['text'], output: ['text'] },
     variants,
     cost: [],
-    limit: { context: option.contextWindow ?? 200_000, output: 32_000 },
+    limit: { context: option.contextWindow ?? 200_000, output: option.maxOutputTokens ?? 32_000 },
   }
 }
 

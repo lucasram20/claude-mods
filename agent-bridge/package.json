@@ -1,6 +1,6 @@
 {
   "name": "claude-mods-agent-bridge",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "description": "Unified bridge for Google Antigravity (isolated ACP), Kiro (ACP v3), and Claude Code (stream-json CLI) across OpenCode, Pi, and Claude Code",
   "license": "MIT",
