@@ -34,7 +34,7 @@ function makeSandbox(context: TestContext) {
   return { root, home, paths }
 }
 
-test('installs ONLY agent-bridge runtime (core/opencode/pi) and safely patches OpenCode and Pi with backups', async (context) => {
+test('installs unified agent-bridge runtime (core/opencode/pi/claude) and safely patches OpenCode and Pi with backups', async (context) => {
   const { paths } = makeSandbox(context)
 
   // Seed pre-existing OpenCode & Pi configs to verify existing plugins/packages/keys are preserved.
@@ -51,12 +51,15 @@ test('installs ONLY agent-bridge runtime (core/opencode/pi) and safely patches O
     'utf8',
   )
 
-  const res = await installAgentBridge('all', paths, { reloadOpenCode: false })
+  const res = await installAgentBridge('all', paths, { reloadOpenCode: false, version: '0.1.3' })
 
-  // Runtime contains ONLY core, opencode, pi — never statusline or better-diff.
+  // Runtime contains unified agent-bridge folders — never statusline, better-diff, or legacy server/.
   assert.equal(existsSync(join(res.runtimeDir, 'core', 'bridge.ts')), true)
   assert.equal(existsSync(join(res.runtimeDir, 'opencode', 'index.ts')), true)
   assert.equal(existsSync(join(res.runtimeDir, 'pi', 'index.ts')), true)
+  assert.equal(existsSync(join(res.runtimeDir, 'claude', 'main.ts')), true)
+  assert.equal(existsSync(join(res.runtimeDir, '.claude-plugin', 'plugin.json')), true)
+  assert.equal(existsSync(join(res.runtimeDir, 'commands', 'kiro-login.md')), true)
   assert.equal(existsSync(join(res.runtimeDir, 'statusline')), false)
   assert.equal(existsSync(join(res.runtimeDir, 'better-diff')), false)
   assert.equal(existsSync(join(res.runtimeDir, 'server')), false)
@@ -124,7 +127,7 @@ test('migrates legacy opencode.json plugin entry to auto-discovered plugins/agen
   assert.equal(before.opencodeConfig.installMode, 'legacy-config')
 
   // Installing/updating migrates to auto-discovered directory plugin and strips legacy opencode.json entry.
-  const migrated = await updateInstalledAgentBridge('0.1.2', paths, { reloadOpenCode: false })
+  const migrated = await updateInstalledAgentBridge('0.1.3', paths, { reloadOpenCode: false })
   assert.equal(migrated.status, 'updated')
   assert.deepEqual(migrated.targets, ['opencode'])
   assert.equal(existsSync(join(paths.opencodePluginDir, 'package.json')), true)
@@ -142,12 +145,12 @@ test('migrates legacy opencode.json plugin entry to auto-discovered plugins/agen
   assert.equal(after.opencodeConfig.installMode, 'directory')
 
   // Explicit helper call also keeps package.json valid.
-  installOpenCodeAutoPlugin(paths.opencodePluginDir, join(paths.runtimeDir, 'opencode'), paths.opencodeConfigPath, '0.1.2')
+  installOpenCodeAutoPlugin(paths.opencodePluginDir, join(paths.runtimeDir, 'opencode'), paths.opencodeConfigPath, '0.1.3')
   const manifest = JSON.parse(readFileSync(join(paths.opencodePluginDir, 'package.json'), 'utf8')) as {
     version: string
     exports: Record<string, string>
   }
-  assert.equal(manifest.version, '0.1.2')
+  assert.equal(manifest.version, '0.1.3')
   assert.equal(manifest.exports['.'], './index.ts')
   assert.equal(manifest.exports['./tui'], './tui.ts')
 })
@@ -182,7 +185,7 @@ test('replaces older relative repo paths cleanly when upgrading to runtime insta
 test('built standalone CLI bundle executes --help and --version cleanly with zero external deps', () => {
   assert.equal(existsSync(DIST_CLI), true, 'Expected dist/cli.mjs to be built before running tests')
   const help = execFileSync(process.execPath, [DIST_CLI, '--help'], { encoding: 'utf8', windowsHide: true })
-  assert.match(help, /Antigravity & Kiro ACP/i)
+  assert.match(help, /Antigravity, Kiro & Claude Code/i)
   assert.match(help, /--install/)
   assert.match(help, /--update/)
   const version = execFileSync(process.execPath, [DIST_CLI, '--version'], { encoding: 'utf8', windowsHide: true }).trim()

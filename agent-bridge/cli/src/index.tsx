@@ -12,26 +12,26 @@ import {
 
 declare const __AGENT_BRIDGE_CLI_VERSION__: string | undefined
 
-const VERSION = typeof __AGENT_BRIDGE_CLI_VERSION__ === 'string' ? __AGENT_BRIDGE_CLI_VERSION__ : '0.1.2'
+const VERSION = typeof __AGENT_BRIDGE_CLI_VERSION__ === 'string' ? __AGENT_BRIDGE_CLI_VERSION__ : '0.1.3'
 
 function printHelp(): void {
   process.stdout.write(
     [
-      `agent-bridge v${VERSION} — Installer CLI for Antigravity & Kiro ACP (OpenCode + Pi)`,
+      `agent-bridge v${VERSION} — Unified Installer CLI for Antigravity, Kiro & Claude Code (OpenCode + Pi)`,
       '',
       'Usage:',
       '  agent-bridge                        Launch interactive Ink TUI installer',
       '  agent-bridge --install [target]     Install for all | opencode | pi (default: all)',
       '  agent-bridge --update [--force]     Detect installed OpenCode/Pi plugin(s) & update only if newer',
       '  agent-bridge --uninstall [target]   Remove from all | opencode | pi (default: all)',
-      '  agent-bridge --status [--json]      Print detected OpenCode, Pi, agy & kiro status',
+      '  agent-bridge --status [--json]      Print detected OpenCode, Pi, agy, kiro & claude status',
       '  agent-bridge --version              Show CLI version',
       '  agent-bridge --help                 Show this help',
       '',
       'Notes:',
-      '  • Installs ONLY Agent Bridge (agy-acp & kiro-acp) for OpenCode and Pi.',
+      '  • Installs ONLY Agent Bridge (agy-acp, kiro-acp & claude-acp) for OpenCode and Pi.',
       '  • Antigravity uses an isolated profile (~/.agent-bridge/antigravity) separate from your main agy CLI.',
-      '  • Kiro uses your already-installed kiro-cli account.',
+      '  • Kiro and Claude Code reuse your already-installed kiro-cli and claude logins.',
       '',
     ].join('\n'),
   )
@@ -72,6 +72,7 @@ async function main(): Promise<void> {
             `  Pi:           ${env.piConfig.installed ? 'configured' : 'not configured'} (${env.piConfig.configPath})`,
             `  Antigravity:  ${!auth.antigravity.installed ? 'not installed' : auth.antigravity.signedIn ? `signed in (isolated · ${auth.antigravity.models?.length ?? 0} models)` : 'signed out (isolated)'}`,
             `  Kiro:         ${!auth.kiro.installed ? 'not installed' : auth.kiro.signedIn ? `signed in (${auth.kiro.account ?? 'kiro-cli'} · ${auth.kiro.models?.length ?? 0} models)` : 'signed out'}`,
+            `  Claude Code:  ${!auth.claude.installed ? 'not installed' : auth.claude.signedIn ? `signed in (${auth.claude.account ?? 'claude'} · ${auth.claude.models?.length ?? 0} models)` : 'signed out'}`,
             '',
           ].join('\n'),
         )

@@ -5,6 +5,7 @@ import type { ProviderStatus } from '../../core/types.ts'
 export interface BridgeAuthStatus {
   antigravity: ProviderStatus
   kiro: ProviderStatus
+  claude: ProviderStatus
 }
 
 export function createCliBridge(profileDir?: string): AgentBridge {
@@ -14,8 +15,12 @@ export function createCliBridge(profileDir?: string): AgentBridge {
 }
 
 export async function fetchAuthStatus(bridge: AgentBridge): Promise<BridgeAuthStatus> {
-  const [antigravity, kiro] = await Promise.all([bridge.antigravity.status(), bridge.kiro.status()])
-  return { antigravity, kiro }
+  const [antigravity, kiro, claude] = await Promise.all([
+    bridge.antigravity.status(),
+    bridge.kiro.status(),
+    bridge.claude.status(),
+  ])
+  return { antigravity, kiro, claude }
 }
 
 export async function openAuthUrl(url: string): Promise<void> {

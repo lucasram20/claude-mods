@@ -46,6 +46,7 @@ if (args[0] === 'chat' && args.includes('--list-models')) {
       default_model: 'auto',
       models: [
         { model_id: 'auto', model_name: 'Auto', context_window_tokens: 200000 },
+        { model_id: 'claude-sonnet-5.6', model_name: 'claude-sonnet-5.6', context_window_tokens: 1000000 },
         { model_id: 'claude-sonnet-5.5', model_name: 'Claude Sonnet 5.5', context_window_tokens: 1000000 },
         { model_id: 'claude-opus-5.5', model_name: 'Claude Opus 5.5', context_window_tokens: 1000000 },
         { model_id: 'claude-haiku-5.5', model_name: 'Claude Haiku 5.5', context_window_tokens: 500000 },
@@ -130,6 +131,7 @@ const buildConfigOptions = ({ includeModel = true } = {}) => {
       currentValue: currentModel,
       options: [
         { value: 'auto', name: 'Auto' },
+        { value: 'claude-sonnet-5.6', name: 'claude-sonnet-5.6' },
         { value: 'claude-sonnet-5.5', name: 'Claude Sonnet 5.5' },
         { value: 'claude-opus-5.5', name: 'Claude Opus 5.5' },
         { value: 'claude-haiku-5.5', name: 'Claude Haiku 5.5' },

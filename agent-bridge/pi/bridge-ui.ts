@@ -1,5 +1,6 @@
 import { pickPermissionDecision } from '../core/permissions.ts'
 import type { AntigravityProvider } from '../core/providers/antigravity.ts'
+import type { ClaudeLoginOptions, ClaudeProvider } from '../core/providers/claude.ts'
 import type { KiroLoginOptions, KiroProvider } from '../core/providers/kiro.ts'
 import { PERMISSION_MODES, type PermissionDecision, type PermissionMode, type PermissionPrompt } from '../core/types.ts'
 import type { PiExtensionContext } from './types.ts'
@@ -33,7 +34,8 @@ export function createPiPermissionHandler(
 
     if (choices.length === 0) return { outcome: 'cancelled' }
 
-    const providerLabel = prompt.provider === 'antigravity' ? 'Antigravity' : 'Kiro'
+    const providerLabel =
+      prompt.provider === 'antigravity' ? 'Antigravity' : prompt.provider === 'kiro' ? 'Kiro' : 'Claude Code'
     const title = prompt.detail && prompt.detail !== prompt.title
       ? `${providerLabel}: ${prompt.title}\n${prompt.detail}`
       : `${providerLabel}: ${prompt.title}`
@@ -253,12 +255,107 @@ export async function runPiKiroLogout(
   }
 }
 
+export async function runPiClaudeLogin(
+  claude: Pick<ClaudeProvider, 'status' | 'loginStart' | 'resetLogin'>,
+  ctx: PiExtensionContext,
+  showMessage: (text: string) => void,
+  openUrl: (url: string) => Promise<void>,
+  options?: ClaudeLoginOptions,
+  onSignedIn?: () => Promise<number>,
+): Promise<void> {
+  const status = await claude.status()
+  if (!status.installed) {
+    const message = `${status.issue ?? 'Claude Code (`claude`) is not installed.'} Install it from https://code.claude.com/docs/en/setup.`
+    ctx.ui.notify(message, 'error')
+    showMessage(message)
+    return
+  }
+  if (status.signedIn) {
+    const count = (await onSignedIn?.()) ?? status.models?.length ?? 0
+    const message = `Using installed claude CLI account (${status.account ?? 'signed in'}) — ${count} models available in /model under claude-acp.`
+    ctx.ui.notify(message, 'info')
+    showMessage(message)
+    return
+  }
+
+  ctx.ui.setStatus(STATUS_KEY, 'Claude Code: starting sign-in...')
+  try {
+    const flow = await claude.loginStart(options)
+    if (flow.url) await openUrl(flow.url).catch(() => undefined)
+    ctx.ui.notify(flow.instructions, 'info')
+    showMessage(flow.instructions)
+    ctx.ui.setStatus(STATUS_KEY, 'Claude Code: waiting for browser sign-in...')
+
+    if (ctx.hasUI) {
+      const proceed = await ctx.ui.confirm(
+        'Claude Code Sign-In',
+        `${flow.instructions}\n\nClick Confirm once you have authorized in the browser, or Cancel to abort.`,
+        { signal: ctx.signal, blockedKind: 'question' },
+      )
+      if (!proceed) {
+        await claude.resetLogin()
+        ctx.ui.notify('Claude Code sign-in cancelled.', 'warning')
+        showMessage('Claude Code sign-in was cancelled.')
+        return
+      }
+    }
+
+    const result = await flow.wait
+    if (result.ok) {
+      const count = (await onSignedIn?.()) ?? 0
+      const message = `Signed in to Claude Code. ${count} models are now in /model under claude-acp.`
+      ctx.ui.notify(message, 'info')
+      showMessage(message)
+    } else {
+      const message = `Claude Code sign-in failed: ${result.error ?? 'claude did not say why.'} Run /claude-login to try again.`
+      ctx.ui.notify(message, 'error')
+      showMessage(message)
+    }
+  } catch (error) {
+    await claude.resetLogin()
+    const message = `Claude Code sign-in failed: ${(error as Error).message}`
+    ctx.ui.notify(message, 'error')
+    showMessage(message)
+  } finally {
+    ctx.ui.setStatus(STATUS_KEY, undefined)
+  }
+}
+
+export async function runPiClaudeLogout(
+  claude: Pick<ClaudeProvider, 'logout'>,
+  ctx: PiExtensionContext,
+  showMessage: (text: string) => void,
+  onSignedOut?: () => void,
+): Promise<void> {
+  if (ctx.hasUI) {
+    const confirmed = await ctx.ui.confirm(
+      'Disconnect Claude Code (`claude`)',
+      'Sign out of `claude` on this machine and remove claude-acp models?',
+      { signal: ctx.signal, blockedKind: 'question' },
+    )
+    if (!confirmed) return
+  }
+  const result = await claude.logout()
+  if (result.ok) {
+    onSignedOut?.()
+    const message = 'Disconnected Claude Code (`claude auth logout`) and unloaded claude-acp models.'
+    ctx.ui.notify(message, 'info')
+    showMessage(message)
+  } else {
+    const message = `Could not disconnect Claude Code: ${result.error ?? 'unknown error'}`
+    ctx.ui.notify(message, 'error')
+    showMessage(message)
+  }
+}
+
 export interface PiControlPanelActions {
   getSummary: () => Promise<{
     agyLine: string
     kiroLine: string
+    claudeLine: string
     agySignedIn: boolean
     kiroSignedIn: boolean
+    claudeSignedIn: boolean
     permissionMode: PermissionMode
     kiroAgent: string
     kiroAgents: readonly string[]
@@ -268,6 +365,8 @@ export interface PiControlPanelActions {
   agyLogout: () => Promise<void>
   kiroLogin: () => Promise<void>
   kiroLogout: () => Promise<void>
+  claudeLogin: () => Promise<void>
+  claudeLogout: () => Promise<void>
   refresh: () => Promise<void>
   setMode: (mode: PermissionMode) => Promise<void>
   setKiroAgent: (agent: string) => Promise<void>
@@ -283,6 +382,7 @@ export async function openPiControlPanel(
   const statusText = [
     `Antigravity (agy-acp): ${summary.agyLine}`,
     `Kiro (kiro-acp): ${summary.kiroLine}`,
+    `Claude Code (claude-acp): ${summary.claudeLine}`,
     `Permission mode: ${summary.permissionMode} · Kiro agent: ${summary.kiroAgent} · Warm sessions: ${summary.activeSessions}`,
   ].join('\n')
 
@@ -300,11 +400,15 @@ export async function openPiControlPanel(
     ...(summary.kiroSignedIn
       ? [{ label: 'Kiro: Disconnect account (kiro-cli logout)', run: () => actions.kiroLogout() }]
       : []),
-    { label: 'Refresh agy-acp & kiro-acp models in /model', run: () => actions.refresh() },
+    { label: `Claude Code: Check / Sign in (claude) — ${summary.claudeLine}`, run: () => actions.claudeLogin() },
+    ...(summary.claudeSignedIn
+      ? [{ label: 'Claude Code: Disconnect account (claude auth logout)', run: () => actions.claudeLogout() }]
+      : []),
+    { label: 'Refresh agy-acp, kiro-acp & claude-acp models in /model', run: () => actions.refresh() },
     {
       label: `Change permission mode (current: ${summary.permissionMode})`,
       run: async () => {
-        const next = await ctx.ui.select('Select ACP Permission Mode', [...PERMISSION_MODES], {
+        const next = await ctx.ui.select('Select Permission Mode', [...PERMISSION_MODES], {
           signal: ctx.signal,
           blockedKind: 'question',
         })
@@ -324,11 +428,11 @@ export async function openPiControlPanel(
         if (next) await actions.setKiroAgent(next === 'default' ? '' : next)
       },
     },
-    { label: `Close warm ACP sessions (${summary.activeSessions} active)`, run: () => actions.closeSessions() },
+    { label: `Close warm sessions (${summary.activeSessions} active)`, run: () => actions.closeSessions() },
   ]
 
   const picked = await ctx.ui.select(
-    'Agent Bridge — Antigravity & Kiro ACP',
+    'Agent Bridge — Antigravity, Kiro & Claude Code',
     items.map((item) => item.label),
     {
       signal: ctx.signal,

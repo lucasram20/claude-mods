@@ -9,6 +9,8 @@ import type { Plugin as TuiPlugin } from '@opencode/plugin/tui'
 import {
   AGY_PROVIDER_ID,
   AGY_SDK_PACKAGE,
+  CLAUDE_PROVIDER_ID,
+  CLAUDE_SDK_PACKAGE,
   createOpenCodePlugin,
   KIRO_PROVIDER_ID,
   KIRO_SDK_PACKAGE,
@@ -19,6 +21,7 @@ import { normalizeAcpToolCall, normalizePlanTodos } from '../core/tool-normalize
 
 const FAKE_AGY = [process.execPath, join(import.meta.dirname, 'fixtures', 'fake-agy.mjs')] as const
 const FAKE_KIRO = [process.execPath, join(import.meta.dirname, 'fixtures', 'fake-kiro.mjs')] as const
+const FAKE_CLAUDE = [process.execPath, join(import.meta.dirname, 'fixtures', 'fake-claude.mjs')] as const
 
 async function collectStream(stream: ReadableStream<LanguageModelV3StreamPart>): Promise<LanguageModelV3StreamPart[]> {
   const parts: LanguageModelV3StreamPart[] = []
@@ -35,8 +38,10 @@ async function setupOpenCode(context: TestContext) {
   const root = mkdtempSync(join(tmpdir(), 'agent-bridge-oc-'))
   const profileDir = join(root, 'agy-profile')
   const kiroStateDir = join(root, 'kiro-state')
+  const claudeStateDir = join(root, 'claude-state')
   const workspaceDir = join(root, 'workspace')
   mkdirSync(kiroStateDir, { recursive: true })
+  mkdirSync(claudeStateDir, { recursive: true })
   mkdirSync(workspaceDir, { recursive: true })
 
   const storageMap = new Map<string, unknown>()
@@ -111,6 +116,11 @@ async function setupOpenCode(context: TestContext) {
       env: { ...process.env, FAKE_KIRO_STATE_DIR: kiroStateDir },
       waits: { probe: 5_000, reply: 5_000, loginStart: 5_000, loginFinish: 5_000, prompt: 10_000 },
     },
+    claude: {
+      command: FAKE_CLAUDE,
+      env: { ...process.env, FAKE_CLAUDE_STATE_DIR: claudeStateDir },
+      waits: { probe: 5_000, reply: 5_000, loginStart: 5_000, loginFinish: 5_000, prompt: 10_000 },
+    },
     openBrowser: async () => undefined,
   })
 
@@ -135,7 +145,7 @@ async function setupOpenCode(context: TestContext) {
   }
 }
 
-test('OpenCode registers agy-acp and kiro-acp as first-class model providers and streams ACP turns natively', async (context) => {
+test('OpenCode registers agy-acp, kiro-acp and claude-acp as first-class model providers and streams turns natively', async (context) => {
   const { getProviders, getRpc, getLanguageModel, assertedPermissions } = await setupOpenCode(context)
   const rpc = getRpc()
 
@@ -153,17 +163,31 @@ test('OpenCode registers agy-acp and kiro-acp as first-class model providers and
   assert.equal(kiroStart.userCode, 'ABCD-EFGH')
   const kiroDone = (await rpc.kiroLoginWait!({}, {})) as { ok: boolean; modelsCount: number }
   assert.equal(kiroDone.ok, true)
-  assert.equal(kiroDone.modelsCount, 4)
+  assert.equal(kiroDone.modelsCount, 5)
+
+  // Sign in to Claude Code via RPC (triggers provider reload).
+  const claudeStart = (await rpc.claudeLoginStart!({}, {})) as { ok: boolean; url?: string }
+  assert.equal(claudeStart.ok, true)
+  assert.match(claudeStart.url ?? '', /claude\.ai\/oauth\/authorize/)
+  const claudeDone = (await rpc.claudeLoginWait!({}, {})) as { ok: boolean; modelsCount: number }
+  assert.equal(claudeDone.ok, true)
+  assert.equal(claudeDone.modelsCount, 4)
 
   assert.deepEqual(
     getProviders()
       .map((p) => p.info.id)
       .sort(),
-    [AGY_PROVIDER_ID, KIRO_PROVIDER_ID],
+    [AGY_PROVIDER_ID, CLAUDE_PROVIDER_ID, KIRO_PROVIDER_ID],
   )
   const kiroEntry = getProviders().find((p) => p.info.id === KIRO_PROVIDER_ID) as
     | { models: { id: string; variants?: { id: string }[]; limit?: { context: number } }[] }
     | undefined
+  const kiroSonnet56 = kiroEntry?.models.find((m) => m.id === 'claude-sonnet-5.6')
+  assert.deepEqual(
+    kiroSonnet56?.variants?.map((v) => v.id),
+    ['low', 'medium', 'high', 'xhigh', 'max'],
+  )
+  assert.equal(kiroSonnet56?.limit?.context, 1_000_000)
   const kiroHaiku = kiroEntry?.models.find((m) => m.id === 'claude-haiku-5.5')
   assert.deepEqual(
     kiroHaiku?.variants?.map((v) => v.id),
@@ -228,19 +252,60 @@ test('OpenCode registers agy-acp and kiro-acp as first-class model providers and
   assert.equal(kiroReasoning, 'Kiro thinking on claude-sonnet-5.5 (max)')
   assert.deepEqual(kiroToolResults[0]?.result, { type: 'text', value: 'Scanned 3 files' })
 
-  // Disconnecting both accounts removes them from OpenCode's registered providers.
+  // Stream a primary Claude Code turn with thinking, tool result, TodoWrite, and token usage.
+  const claudeModel = getLanguageModel(CLAUDE_SDK_PACKAGE, 'sonnet')
+  const claudeRes = await claudeModel.doStream({
+    prompt: [{ role: 'user', content: [{ type: 'text', text: 'Run checks' }] }],
+    headers: { [HEADER_SESSION_ID]: 'oc-thread-1', [HEADER_REQUEST_KIND]: 'primary' },
+    providerOptions: { [CLAUDE_PROVIDER_ID]: { effort: 'xhigh' } },
+  })
+  const claudeParts = await collectStream(claudeRes.stream)
+  const claudeText = claudeParts
+    .filter((p): p is Extract<LanguageModelV3StreamPart, { type: 'text-delta' }> => p.type === 'text-delta')
+    .map((p) => p.delta)
+    .join('')
+  const claudeReasoning = claudeParts
+    .filter((p): p is Extract<LanguageModelV3StreamPart, { type: 'reasoning-delta' }> => p.type === 'reasoning-delta')
+    .map((p) => p.delta)
+    .join('')
+  const claudeToolCalls = claudeParts.filter(
+    (p): p is Extract<LanguageModelV3StreamPart, { type: 'tool-call' }> => p.type === 'tool-call',
+  )
+  const claudeToolResults = claudeParts.filter(
+    (p): p is Extract<LanguageModelV3StreamPart, { type: 'tool-result' }> => p.type === 'tool-result',
+  )
+  const claudeFinish = claudeParts.find((p): p is Extract<LanguageModelV3StreamPart, { type: 'finish' }> => p.type === 'finish')
+  assert.match(claudeText, /model=sonnet,effort=xhigh,mode=manual/)
+  assert.equal(claudeReasoning, 'Claude thinking on sonnet (xhigh)')
+  assert.ok(claudeToolCalls.some((c) => c.toolName === 'read'))
+  assert.ok(claudeToolCalls.some((c) => c.toolName === 'todowrite'))
+  assert.deepEqual(
+    claudeToolResults.find((r) => r.toolName === 'read')?.result,
+    { type: 'text', value: 'README lines: 99' },
+  )
+  assert.equal(claudeFinish?.usage.inputTokens.total, 150)
+
+  // Disconnecting all three accounts removes them from OpenCode's registered providers.
   const agyOut = (await rpc.agyLogout!({}, {})) as { ok: boolean }
   assert.equal(agyOut.ok, true)
   assert.deepEqual(
-    getProviders().map((p) => p.info.id),
-    [KIRO_PROVIDER_ID],
+    getProviders()
+      .map((p) => p.info.id)
+      .sort(),
+    [CLAUDE_PROVIDER_ID, KIRO_PROVIDER_ID],
   )
   const kiroOut = (await rpc.kiroLogout!({}, {})) as { ok: boolean }
   assert.equal(kiroOut.ok, true)
+  assert.deepEqual(
+    getProviders().map((p) => p.info.id),
+    [CLAUDE_PROVIDER_ID],
+  )
+  const claudeOut = (await rpc.claudeLogout!({}, {})) as { ok: boolean }
+  assert.equal(claudeOut.ok, true)
   assert.deepEqual(getProviders(), [])
 })
 
-test('OpenCode TUI plugin runs native dialog.prompt for /agy-login and /kiro-login over RPC', async (context) => {
+test('OpenCode TUI plugin runs native dialog.prompt for /agy-login, /kiro-login and /claude-login over RPC', async (context) => {
   const { getRpc } = await setupOpenCode(context)
   const serverRpc = getRpc()
 
@@ -291,6 +356,8 @@ test('OpenCode TUI plugin runs native dialog.prompt for /agy-login and /kiro-log
     'agent-bridge',
     'agy-login',
     'agy-logout',
+    'claude-login',
+    'claude-logout',
     'kiro-login',
     'kiro-logout',
   ])
@@ -312,7 +379,14 @@ test('OpenCode TUI plugin runs native dialog.prompt for /agy-login and /kiro-log
   }
   assert.ok(toasts.some((t) => t.variant === 'success' && /kiro-acp/.test(t.message)))
 
-  // Trigger /agy-logout and /kiro-logout in TUI -> confirms and disconnects both accounts.
+  // Trigger /claude-login in TUI -> opens Claude auth flow and loads claude-acp models.
+  registeredCommands.get('claude-login')!()
+  for (let i = 0; i < 160 && !toasts.some((t) => /claude-acp/.test(t.message)); i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 25))
+  }
+  assert.ok(toasts.some((t) => t.variant === 'success' && /claude-acp/.test(t.message)))
+
+  // Trigger /agy-logout, /kiro-logout, and /claude-logout in TUI -> confirms and disconnects all accounts.
   registeredCommands.get('agy-logout')!()
   for (let i = 0; i < 160 && !toasts.some((t) => /Antigravity Disconnected/.test(t.title ?? '')); i += 1) {
     await new Promise((resolve) => setTimeout(resolve, 25))
@@ -324,6 +398,12 @@ test('OpenCode TUI plugin runs native dialog.prompt for /agy-login and /kiro-log
     await new Promise((resolve) => setTimeout(resolve, 25))
   }
   assert.ok(toasts.some((t) => t.title === 'Kiro Disconnected'))
+
+  registeredCommands.get('claude-logout')!()
+  for (let i = 0; i < 160 && !toasts.some((t) => /Claude Code Disconnected/.test(t.title ?? '')); i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 25))
+  }
+  assert.ok(toasts.some((t) => t.title === 'Claude Code Disconnected'))
 })
 
 test('normalizes real Antigravity and Kiro ACP tool calls into native OpenCode tool schemas', () => {

@@ -21,9 +21,9 @@ Click any mod below to open its dedicated guide and install instructions.
 | --- | --- | --- | --- |
 | 📊 [**statusline**](statusline/GUIDE.md) | ![Claude Code](https://img.shields.io/badge/Claude%20Code-D97706?style=flat-square&logo=anthropic&logoColor=white) | Themed status line with model, color-coded context bar, git status, now-playing track, and clock | `npx claude-mods-statusline` |
 | 🔀 [**better-diff**](better-diff/README.md) | ![Claude Code](https://img.shields.io/badge/Claude%20Code-D97706?style=flat-square&logo=anthropic&logoColor=white) | Side-by-side split diff for `Edit` and `Write` results with line numbers and syntax highlighting | [Guide](better-diff/README.md#install) |
-| 🌉 [**agent-bridge / opencode**](agent-bridge/opencode/README.md) | ![OpenCode](https://img.shields.io/badge/OpenCode-111827?style=flat-square&logo=terminal&logoColor=white) | First-class `agy-acp` (isolated) & `kiro-acp` (v3) model providers in `/models`, effort levels, thinking/tool blocks & TUI dialogs | [CLI Installer](agent-bridge/cli/README.md#quick-install) |
-| 🧩 [**agent-bridge / pi**](agent-bridge/pi/README.md) | ![Pi](https://img.shields.io/badge/Pi-7C3AED?style=flat-square&logo=terminal&logoColor=white) | First-class `agy-acp` (isolated) & `kiro-acp` (v3) model providers in `/model`, Shift+Tab effort levels, thinking blocks & `/login` | [CLI Installer](agent-bridge/cli/README.md#quick-install) |
-| 🔌 [**agent-bridge / server**](agent-bridge/server/README.md) | ![Claude Code](https://img.shields.io/badge/Claude%20Code-D97706?style=flat-square&logo=anthropic&logoColor=white) | Claude Code MCP plugin for isolated Google Antigravity CLI sign-in (`/agy-login`) | [Guide](agent-bridge/server/README.md#install) |
+| 🌉 [**agent-bridge / opencode**](agent-bridge/opencode/README.md) | ![OpenCode](https://img.shields.io/badge/OpenCode-111827?style=flat-square&logo=terminal&logoColor=white) | Unified `agy-acp` (isolated), `kiro-acp` (v3, incl. `claude-sonnet-5.6` efforts) & `claude-acp` (`stream-json`) model providers in `/models`, effort levels, thinking/tool blocks & TUI dialogs | [CLI Installer](agent-bridge/cli/README.md#quick-install--update) |
+| 🧩 [**agent-bridge / pi**](agent-bridge/pi/README.md) | ![Pi](https://img.shields.io/badge/Pi-7C3AED?style=flat-square&logo=terminal&logoColor=white) | Unified `agy-acp` (isolated), `kiro-acp` (v3, incl. `claude-sonnet-5.6` efforts) & `claude-acp` (`stream-json`) model providers in `/model`, Shift+Tab effort levels, thinking blocks & `/login` | [CLI Installer](agent-bridge/cli/README.md#quick-install--update) |
+| 🔌 [**agent-bridge / claude**](agent-bridge/claude/README.md) | ![Claude Code](https://img.shields.io/badge/Claude%20Code-D97706?style=flat-square&logo=anthropic&logoColor=white) | Unified Claude Code MCP plugin backed by shared `core/bridge.ts` (`agy_*` & `kiro_*`, leaves `~/.claude/settings.json` local proxy untouched) | [Guide](agent-bridge/claude/README.md#install) |
 
 > Overview of the shared ACP architecture & vendor ToS research: [`agent-bridge/README.md`](agent-bridge/README.md) · [`agent-bridge/RESEARCH.md`](agent-bridge/RESEARCH.md)
 
@@ -44,15 +44,16 @@ claude-mods/
 ├── better-diff/                     # Side-by-side split diff plugin for Claude Code
 │   ├── README.md                    # Plugin guide & install steps
 │   └── hooks/
-├── agent-bridge/                    # Antigravity & Kiro ACP bridge + Ink CLI + Claude Code MCP
+├── agent-bridge/                    # Unified Antigravity, Kiro & Claude Code bridge + Ink CLI
 │   ├── README.md                    # Architecture overview, quick install & permission modes
 │   ├── RESEARCH.md                  # Vendor terms & T3 Code ACP notes
-│   ├── cli/                         # TypeScript + Ink cross-platform installer CLI (OpenCode & Pi)
-│   ├── core/                        # Shared dependency-free ACP client, permissions & providers
+│   ├── cli/                         # TypeScript + Ink cross-platform installer CLI (OpenCode, Pi & Claude runtime)
+│   ├── core/                        # Shared dependency-free ACP / stream-json client, permissions & providers
 │   ├── opencode/                    # Dedicated OpenCode v2 plugin + README
 │   ├── pi/                          # Dedicated Pi v1.8 extension package + README
-│   ├── server/                      # Existing Claude Code MCP plugin + README
-│   └── test/                        # Offline node:test suite (fake-agy.mjs & fake-kiro.mjs)
+│   ├── claude/                      # Unified Claude Code MCP plugin + README (replaces legacy server/)
+│   ├── commands/                    # Claude Code slash commands (/agy*, /kiro*)
+│   └── test/                        # Offline node:test suite (fake-agy, fake-kiro, fake-claude)
 ├── CLAUDE.md                     # Repo conventions, commit rules & CI layout
 └── LICENSE                       # MIT
 ```

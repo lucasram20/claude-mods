@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Box, Text, useApp, useInput } from 'ink'
 import type { AgentBridge } from '../../core/bridge.ts'
+import type { ClaudeLoginFlow } from '../../core/providers/claude.ts'
 import type { KiroLoginFlow } from '../../core/providers/kiro.ts'
 import type { ProviderStatus } from '../../core/types.ts'
 import { createCliBridge, openAuthUrl } from './auth.ts'
@@ -30,6 +31,7 @@ type Screen =
   | { id: 'disconnect-select' }
   | { id: 'agy-paste'; url: string; profileDir: string }
   | { id: 'kiro-wait'; flow: KiroLoginFlow }
+  | { id: 'claude-wait'; flow: ClaudeLoginFlow }
   | { id: 'result'; title: string; tone: 'success' | 'error' | 'info'; lines: string[] }
 
 type CheckStepState = 'loading' | 'done' | 'warn'
@@ -39,6 +41,7 @@ interface ScanSteps {
   release: { state: CheckStepState; detail: string }
   agy: { state: CheckStepState; detail: string }
   kiro: { state: CheckStepState; detail: string }
+  claude: { state: CheckStepState; detail: string }
 }
 
 const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
@@ -110,6 +113,7 @@ export function App({ version }: AppProps) {
   const [release, setRelease] = useState<ReleaseCheckResult | undefined>()
   const [agyStatus, setAgyStatus] = useState<ProviderStatus | undefined>()
   const [kiroStatus, setKiroStatus] = useState<ProviderStatus | undefined>()
+  const [claudeStatus, setClaudeStatus] = useState<ProviderStatus | undefined>()
   const [screen, setScreen] = useState<Screen>({ id: 'scanning' })
   const [steps, setSteps] = useState<ScanSteps>(() => {
     // Immediate synchronous config scan so frame 1 already shows detected OpenCode/Pi state.
@@ -130,6 +134,7 @@ export function App({ version }: AppProps) {
       release: { state: 'loading', detail: 'Checking latest GitHub release...' },
       agy: { state: 'loading', detail: 'Checking isolated Antigravity CLI profile...' },
       kiro: { state: 'loading', detail: 'Checking installed Kiro CLI account...' },
+      claude: { state: 'loading', detail: 'Checking installed Claude Code account...' },
     }
   })
 
@@ -142,6 +147,7 @@ export function App({ version }: AppProps) {
       release: { state: 'loading', detail: 'Checking latest GitHub release...' },
       agy: { state: 'loading', detail: 'Checking isolated Antigravity CLI profile...' },
       kiro: { state: 'loading', detail: 'Checking installed Kiro CLI account...' },
+      claude: { state: 'loading', detail: 'Checking installed Claude Code account...' },
     })
 
     const envPromise = inspectEnvironment(paths).then((nextEnv) => {
@@ -212,7 +218,23 @@ export function App({ version }: AppProps) {
       return status
     })
 
-    await Promise.all([envPromise, releasePromise, agyPromise, kiroPromise])
+    const claudePromise = bridge.claude.status().then((status) => {
+      setClaudeStatus(status)
+      setSteps((prev) => ({
+        ...prev,
+        claude: {
+          state: status.installed ? 'done' : 'warn',
+          detail: !status.installed
+            ? 'Not installed'
+            : status.signedIn
+              ? `Signed in (${status.account ?? 'claude'}) · ${status.models?.length ?? 0} models`
+              : 'Installed · signed out',
+        },
+      }))
+      return status
+    })
+
+    await Promise.all([envPromise, releasePromise, agyPromise, kiroPromise, claudePromise])
     setScreen({ id: 'menu' })
   }, [bridge, paths, version])
 
@@ -258,9 +280,10 @@ export function App({ version }: AppProps) {
         ...res.warnings.map((w) => `Note: ${w}`),
         '',
         'Next steps:',
-        '  • In OpenCode: run /agy-login (isolated profile) or /kiro-login, then pick models in /models',
-        '  • In Pi: run /agy-login or /kiro-login, pick models in /model, and Shift+Tab for effort levels',
-        '  • Disconnect anytime via /agy-logout, /kiro-logout, or this installer CLI',
+        '  • In OpenCode: run /agy-login, /kiro-login, or /claude-login, then pick models in /models',
+        '  • In Pi: run /agy-login, /kiro-login, or /claude-login, pick models in /model, and Shift+Tab for effort levels',
+        '  • In Claude Code: run `claude --plugin-dir ~/.agent-bridge/runtime` (leaves ~/.claude/settings.json untouched)',
+        '  • Disconnect anytime via /agy-logout, /kiro-logout, /claude-logout, or this installer CLI',
       ]
       setScreen({ id: 'result', title: `Agent Bridge v${version} Ready`, tone: 'success', lines })
     } catch (error) {
@@ -332,7 +355,7 @@ export function App({ version }: AppProps) {
       if (res.runtimeRemoved) {
         lines.push(`Removed runtime directory: ${paths.runtimeDir}`)
       }
-      lines.push('', 'Your main agy CLI and kiro-cli accounts were not modified.')
+      lines.push('', 'Your main agy, kiro-cli, and claude accounts were not modified.')
       setScreen({ id: 'result', title: 'Agent Bridge Uninstalled', tone: 'info', lines })
     } catch (error) {
       setScreen({
@@ -474,18 +497,88 @@ export function App({ version }: AppProps) {
     }
   }
 
-  const handleDisconnect = async (which: 'agy' | 'kiro') => {
+  const startClaudeLogin = async () => {
+    setScreen({ id: 'working', label: 'Checking installed Claude Code account...' })
+    try {
+      const status = await bridge.claude.status()
+      if (!status.installed) {
+        setScreen({
+          id: 'result',
+          title: 'Claude Code Not Found',
+          tone: 'error',
+          lines: [status.issue ?? 'Install `claude` from https://code.claude.com/docs/en/setup and try again.'],
+        })
+        return
+      }
+      if (status.signedIn) {
+        setScreen({
+          id: 'result',
+          title: 'Claude Code Ready',
+          tone: 'success',
+          lines: [
+            `Account: ${status.account ?? 'signed in'}`,
+            `Models available: ${status.models?.length ?? 0} (provider: claude-acp)`,
+          ],
+        })
+        return
+      }
+      const flow = await bridge.claude.loginStart()
+      if (flow.url) await openAuthUrl(flow.url)
+      setScreen({ id: 'claude-wait', flow })
+      const outcome = await flow.wait
+      if (outcome.ok) {
+        const refreshed = await bridge.claude.status()
+        setScreen({
+          id: 'result',
+          title: 'Claude Code Ready',
+          tone: 'success',
+          lines: [
+            `Account: ${refreshed.account ?? 'signed in'}`,
+            `Loaded ${refreshed.models?.length ?? 0} models for claude-acp with effort levels.`,
+          ],
+        })
+      } else {
+        setScreen({
+          id: 'result',
+          title: 'Claude Code Sign-In Failed',
+          tone: 'error',
+          lines: [outcome.error ?? 'claude auth login did not complete.'],
+        })
+      }
+    } catch (error) {
+      setScreen({
+        id: 'result',
+        title: 'Claude Code Sign-In Failed',
+        tone: 'error',
+        lines: [(error as Error).message],
+      })
+    }
+  }
+
+  const handleDisconnect = async (which: 'agy' | 'kiro' | 'claude') => {
     setScreen({
       id: 'working',
-      label: which === 'agy' ? 'Disconnecting isolated Antigravity profile...' : 'Running `kiro-cli logout`...',
+      label:
+        which === 'agy'
+          ? 'Disconnecting isolated Antigravity profile...'
+          : which === 'kiro'
+            ? 'Running `kiro-cli logout`...'
+            : 'Running `claude auth logout`...',
     })
-    const res = which === 'agy' ? await bridge.antigravity.logout() : await bridge.kiro.logout()
+    const res =
+      which === 'agy'
+        ? await bridge.antigravity.logout()
+        : which === 'kiro'
+          ? await bridge.kiro.logout()
+          : await bridge.claude.logout()
     setScreen({
       id: 'result',
       title: res.ok
         ? which === 'agy'
           ? 'Antigravity Disconnected'
-          : 'Kiro Disconnected'
+          : which === 'kiro'
+            ? 'Kiro Disconnected'
+            : 'Claude Code Disconnected'
         : 'Disconnect Failed',
       tone: res.ok ? 'info' : 'error',
       lines: res.ok
@@ -494,7 +587,9 @@ export function App({ version }: AppProps) {
               `Cleared isolated token in ${paths.antigravityProfileDir}.`,
               'Your main terminal `agy` CLI account was NOT affected.',
             ]
-          : ['Signed out of `kiro-cli` on this machine.']
+          : which === 'kiro'
+            ? ['Signed out of `kiro-cli` on this machine.']
+            : ['Signed out of `claude` on this machine.']
         : [res.error ?? 'Unknown error'],
     })
   }
@@ -516,6 +611,12 @@ export function App({ version }: AppProps) {
       ? `signed in (${kiroStatus.account ?? 'kiro-cli'}) · ${kiroStatus.models?.length ?? 0} models`
       : `installed${kiroStatus.version ? ` v${kiroStatus.version}` : ''} · signed out`
 
+  const claudeSummary = !claudeStatus?.installed
+    ? 'not installed (https://code.claude.com/docs/en/setup)'
+    : claudeStatus.signedIn
+      ? `signed in (${claudeStatus.account ?? 'claude'}) · ${claudeStatus.models?.length ?? 0} models`
+      : `installed${claudeStatus.version ? ` v${claudeStatus.version}` : ''} · signed out`
+
   const menuOptions: SelectOption[] = [
     ...(runtimeOutdated
       ? [
@@ -531,7 +632,7 @@ export function App({ version }: AppProps) {
         ? `Install / Reconfigure Agent Bridge (v${version})`
         : `Install Agent Bridge (OpenCode & Pi) — v${version}`,
       value: 'install',
-      hint: installedAnyHost ? 'Choose OpenCode, Pi, or both' : 'Configures agy-acp & kiro-acp safely with backups',
+      hint: installedAnyHost ? 'Choose OpenCode, Pi, or both' : 'Configures agy-acp, kiro-acp & claude-acp safely',
     },
     {
       label: 'Sign in to Google Antigravity (Isolated Profile)',
@@ -544,10 +645,15 @@ export function App({ version }: AppProps) {
       hint: kiroStatus?.signedIn ? 'uses installed kiro-cli' : 'device login flow',
     },
     {
-      label: 'Disconnect account (Antigravity / Kiro)',
+      label: 'Check / Sign in to Claude Code',
+      value: 'claude-login',
+      hint: claudeStatus?.signedIn ? 'uses installed claude CLI' : 'browser login flow',
+    },
+    {
+      label: 'Disconnect account (Antigravity / Kiro / Claude Code)',
       value: 'disconnect',
-      hint: 'Sign out of isolated agy or kiro-cli',
-      disabled: !agyStatus?.signedIn && !kiroStatus?.signedIn,
+      hint: 'Sign out of isolated agy, kiro-cli, or claude',
+      disabled: !agyStatus?.signedIn && !kiroStatus?.signedIn && !claudeStatus?.signedIn,
     },
     {
       label: 'Uninstall Agent Bridge from OpenCode / Pi',
@@ -558,7 +664,9 @@ export function App({ version }: AppProps) {
     { label: 'Exit', value: 'exit' },
   ]
 
-  const completedSteps = [steps.hosts, steps.release, steps.agy, steps.kiro].filter((s) => s.state !== 'loading').length
+  const completedSteps = [steps.hosts, steps.release, steps.agy, steps.kiro, steps.claude].filter(
+    (s) => s.state !== 'loading',
+  ).length
 
   return (
     <Box flexDirection="column" padding={1}>
@@ -574,20 +682,21 @@ export function App({ version }: AppProps) {
           ) : null}
         </Box>
         <Text color="gray">
-          Google Antigravity (isolated ACP) & Kiro (ACP v3) native model providers for OpenCode and Pi
+          Unified Antigravity (isolated ACP), Kiro (ACP v3) & Claude Code providers for OpenCode and Pi
         </Text>
       </Box>
 
       {screen.id === 'scanning' ? (
         <Box marginTop={1} flexDirection="column" borderStyle="single" borderColor="cyan" paddingX={1}>
           <Text bold color="cyan">
-            Checking environment ({completedSteps}/4)...
+            Checking environment ({completedSteps}/5)...
           </Text>
           <Box marginTop={1} flexDirection="column">
             <StepLoaderRow label="OpenCode & Pi" state={steps.hosts.state} detail={steps.hosts.detail} spinner={scanSpinner} />
             <StepLoaderRow label="GitHub Release" state={steps.release.state} detail={steps.release.detail} spinner={scanSpinner} />
             <StepLoaderRow label="Antigravity (agy)" state={steps.agy.state} detail={steps.agy.detail} spinner={scanSpinner} />
             <StepLoaderRow label="Kiro (kiro-cli)" state={steps.kiro.state} detail={steps.kiro.detail} spinner={scanSpinner} />
+            <StepLoaderRow label="Claude Code" state={steps.claude.state} detail={steps.claude.detail} spinner={scanSpinner} />
           </Box>
         </Box>
       ) : env ? (
@@ -616,6 +725,7 @@ export function App({ version }: AppProps) {
           />
           <StatusRow label="Antigravity (agy)" ok={Boolean(agyStatus?.signedIn)} detail={agySummary} />
           <StatusRow label="Kiro (kiro-cli)" ok={Boolean(kiroStatus?.signedIn)} detail={kiroSummary} />
+          <StatusRow label="Claude Code" ok={Boolean(claudeStatus?.signedIn)} detail={claudeSummary} />
         </Box>
       ) : null}
 
@@ -635,6 +745,7 @@ export function App({ version }: AppProps) {
                   else if (choice === 'disconnect') setScreen({ id: 'disconnect-select' })
                   else if (choice === 'agy-login') void startAgyLogin()
                   else if (choice === 'kiro-login') void startKiroLogin()
+                  else if (choice === 'claude-login') void startClaudeLogin()
                   else if (choice === 'refresh') void refreshAll()
                   else if (choice === 'exit') void bridge.closeAll().finally(() => exit())
                 }}
@@ -695,7 +806,7 @@ export function App({ version }: AppProps) {
           <Box flexDirection="column">
             <Text bold>Disconnect which account?</Text>
             <Box marginTop={1}>
-              <SelectMenu<'agy' | 'kiro' | 'back'>
+              <SelectMenu<'agy' | 'kiro' | 'claude' | 'back'>
                 options={[
                   {
                     label: 'Disconnect Google Antigravity (isolated profile)',
@@ -708,6 +819,12 @@ export function App({ version }: AppProps) {
                     value: 'kiro',
                     hint: 'Signs out of installed kiro-cli',
                     disabled: !kiroStatus?.signedIn,
+                  },
+                  {
+                    label: 'Disconnect Claude Code (runs `claude auth logout`)',
+                    value: 'claude',
+                    hint: 'Signs out of installed claude CLI',
+                    disabled: !claudeStatus?.signedIn,
                   },
                   { label: '← Back', value: 'back' },
                 ]}
@@ -750,6 +867,16 @@ export function App({ version }: AppProps) {
                   Device code: {screen.flow.userCode}
                 </Text>
               ) : null}
+              {screen.flow.url ? <Text color="cyan">URL: {screen.flow.url}</Text> : null}
+              <Text color="gray">{screen.flow.instructions}</Text>
+            </Box>
+          </Box>
+        ) : null}
+
+        {screen.id === 'claude-wait' ? (
+          <Box flexDirection="column">
+            <Spinner label="Waiting for Claude Code browser authorization..." />
+            <Box marginTop={1} flexDirection="column">
               {screen.flow.url ? <Text color="cyan">URL: {screen.flow.url}</Text> : null}
               <Text color="gray">{screen.flow.instructions}</Text>
             </Box>

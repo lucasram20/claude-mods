@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
-import { createAntigravity, type AntigravityOptions } from '../server/antigravity.ts'
+import { createAntigravityProvider, type AntigravityProviderOptions } from '../core/providers/antigravity.ts'
 
 const FAKE_AGY = [process.execPath, join(import.meta.dirname, 'fixtures', 'fake-agy.mjs')] as const
 const CLIENT = { name: 'claude-mods-agent-bridge', version: '0.0.0-test' }
@@ -11,15 +11,18 @@ const SHORT_WAITS = { reply: 5_000, link: 5_000, signIn: 5_000 }
 
 interface Setup {
   env?: NodeJS.ProcessEnv
-  waits?: AntigravityOptions['waits']
+  waits?: AntigravityProviderOptions['waits']
 }
 
 /** A plugin wired to the fake agy, with its own profile folder that is removed again when the test ends. */
 function setup(context: TestContext, { env = {}, waits = SHORT_WAITS }: Setup = {}) {
   const profileDir = mkdtempSync(join(tmpdir(), 'agent-bridge-'))
   const launches = join(profileDir, 'launches.jsonl')
-  context.after(() => rmSync(profileDir, { recursive: true, force: true }))
-  const antigravity = createAntigravity({
+  context.after(async () => {
+    await antigravity.closeAll()
+    rmSync(profileDir, { recursive: true, force: true })
+  })
+  const antigravity = createAntigravityProvider({
     command: FAKE_AGY,
     profileDir,
     env: { ...process.env, ...env, FAKE_AGY_LOG: launches },
@@ -37,7 +40,7 @@ function setup(context: TestContext, { env = {}, waits = SHORT_WAITS }: Setup = 
 
 test('reports when agy is not installed', async () => {
   const profileDir = mkdtempSync(join(tmpdir(), 'agent-bridge-'))
-  const antigravity = createAntigravity({
+  const antigravity = createAntigravityProvider({
     command: 'agent-bridge-no-such-agy',
     profileDir,
     env: process.env,
@@ -46,12 +49,14 @@ test('reports when agy is not installed', async () => {
   })
   try {
     assert.deepEqual(await antigravity.status(), {
+      provider: 'antigravity',
       installed: false,
       signedIn: false,
-      issue: '`agent-bridge-no-such-agy` is not on PATH. Install the Antigravity CLI, then try again.',
+      issue: '`agent-bridge-no-such-agy` is not on PATH. Install the Antigravity CLI from https://antigravity.google/docs/install, then try again.',
       profileDir,
     })
   } finally {
+    await antigravity.closeAll()
     rmSync(profileDir, { recursive: true, force: true })
   }
 })
@@ -97,7 +102,7 @@ test('a rejected code is reported, and cannot be sent twice', async (context) =>
 
   const again = await antigravity.loginSubmit('fake-auth-code')
   assert.equal(again.ok, false)
-  assert.match(again.error ?? '', /No sign-in is waiting/)
+  assert.match(again.error ?? '', /No Antigravity sign-in is waiting/)
 })
 
 test('each login start replaces the sign-in that was waiting', async (context) => {

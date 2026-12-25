@@ -1,4 +1,4 @@
-export type ProviderId = 'antigravity' | 'kiro'
+export type ProviderId = 'antigravity' | 'kiro' | 'claude'
 
 export type PermissionMode = 'read-only' | 'supervised' | 'auto-edits' | 'full-access'
 

@@ -1,9 +1,9 @@
 name: CI / agent-bridge
 
 # Checks agent-bridge across GitHub-hosted runners:
-# - Typechecks core/, opencode/, pi/, server/ and test/
-# - Runs the full offline ACP test suite (isolated Antigravity CLI, Kiro CLI v3, OpenCode plugin, Pi extension, MCP server)
-# - Validates the Pi package manifest and the Claude Code plugin manifest
+# Typechecks core/, opencode/, pi/, claude/ and test/
+# Runs the full offline ACP / stream-json test suite (isolated Antigravity CLI, Kiro CLI v3, Claude Code CLI, OpenCode plugin, Pi extension, unified MCP server)
+# Validates the OpenCode, Pi and Claude Code plugin manifests
 on:
   push:
     branches: [main]
@@ -37,11 +37,11 @@ jobs:
         working-directory: agent-bridge
         run: npm ci
 
-      - name: Typecheck core, opencode, pi, server and tests
+      - name: Typecheck core, opencode, pi, claude and tests
         working-directory: agent-bridge
         run: npm run typecheck
 
-      - name: Run offline ACP, OpenCode, Pi and MCP tests
+      - name: Run offline ACP, Claude Code, OpenCode, Pi and MCP tests
         working-directory: agent-bridge
         run: npm test
 

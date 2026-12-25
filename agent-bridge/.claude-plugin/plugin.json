@@ -1,8 +1,8 @@
 {
   "name": "agent-bridge",
-  "version": "0.1.0",
-  "description": "Sign in to Google Antigravity from Claude Code through its own CLI, in a profile kept separate from your terminal's agy login",
+  "version": "0.3.0",
+  "description": "Unified ACP bridge for Google Antigravity (isolated profile) and Kiro (ACP v3) powered by core/ — shares state with OpenCode and Pi without touching ~/.claude/settings.json",
   "mcpServers": {
-    "agent-bridge": { "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/server/main.ts"] }
+    "agent-bridge": { "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/claude/main.ts"] }
   }
 }

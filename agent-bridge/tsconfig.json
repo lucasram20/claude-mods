@@ -14,5 +14,5 @@
     "erasableSyntaxOnly": true,
     "skipLibCheck": true
   },
-  "include": ["core", "opencode", "pi", "server", "test"]
+  "include": ["core", "opencode", "pi", "claude", "test"]
 }

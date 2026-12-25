@@ -1,7 +1,7 @@
 name: Release / agent-bridge CLI
 
 # Builds and publishes the cross-platform Ink installer CLI for Agent Bridge
-# (Google Antigravity & Kiro ACP for OpenCode and Pi — excludes statusline and better-diff).
+# (Google Antigravity, Kiro ACP v3 & Claude Code CLI across OpenCode, Pi & Claude Code MCP — excludes statusline and better-diff).
 # Uses `agent-bridge-v*` tags so it stays completely independent from `statusline/` semantic-release `v*` tags.
 on:
   push:
@@ -165,9 +165,9 @@ jobs:
           cat > release-notes.md <<EOF
           ## Agent Bridge CLI v${VERSION}
 
-          Interactive **TypeScript + Ink** installer CLI for **Google Antigravity (isolated ACP)** and **Kiro (ACP v3)** native model providers in **OpenCode** and **Pi**.
+          Interactive **TypeScript + Ink** installer CLI for the unified **Agent Bridge** (**Google Antigravity isolated ACP**, **Kiro ACP v3**, and **Claude Code `stream-json`**) across **OpenCode**, **Pi**, and **Claude Code MCP**.
 
-          > **Scope:** Installs **only** Agent Bridge (\`agy-acp\` and \`kiro-acp\`) for OpenCode and Pi. \`statusline\` and \`better-diff\` are not included.
+          > **Scope:** Installs **only** Agent Bridge (\`agy-acp\`, \`kiro-acp\`, \`claude-acp\`, and the unified Claude Code MCP runtime under \`~/.agent-bridge/runtime\`). \`statusline\`, \`better-diff\`, and \`~/.claude/settings.json\` are never modified.
 
           ### Quick Install & Update
 
@@ -189,11 +189,14 @@ jobs:
           \`\`\`
 
           ### What's Included
-          - Interactive Ink TUI installer (\`agent-bridge\`) with live step-by-step loader, automatic version/update detection, auto-discovered OpenCode plugin install (\`~/.config/opencode/plugins/agent-bridge/\`, safe alongside Larp and other external \`opencode.json\` writers), and safe Pi \`settings.json\` backups
-          - Native first-class \`agy-acp/*\` and \`kiro-acp/*\` model providers with per-model effort levels, pure thinking/thought blocks, native tool cards (\`$\` shell cards, \`→ Explored\` read/search groups, edits, \`# Todos\`, activity summaries), and token usage
+          - Unified **Claude Code** provider (\`claude-acp\`) in OpenCode and Pi over unmodified \`claude\` CLI bidirectional \`stream-json\` (omits \`--safe-mode\` so existing local proxy / gateway \`~/.claude/settings.json\` setups stay intact; supports live \`set_model\` / \`set_permission_mode\`, \`--resume --effort\` respawn on effort change, thinking/text/tool/\`TodoWrite\` streaming, and 4-mode permission policy)
+          - **Kiro \`claude-sonnet-5.6\` effort levels** (\`low\`, \`medium\`, \`high\`, \`xhigh\`, \`max\`, default \`medium\`) alongside dynamic \`--list-models\` discovery
+          - **Unified Claude Code MCP plugin** (\`claude/\` + \`.claude-plugin/plugin.json\` + \`commands/\`, replacing legacy \`server/\`): 13 tools (\`agy_*\` & \`kiro_*\`) backed directly by \`core/bridge.ts\` — load with \`claude --plugin-dir ~/.agent-bridge/runtime\` without touching \`~/.claude/settings.json\`
+          - Interactive Ink TUI installer (\`agent-bridge\`) with live 5-step environment loader, automatic version/update detection, auto-discovered OpenCode plugin install (\`~/.config/opencode/plugins/agent-bridge/\`, safe alongside Larp and other external \`opencode.json\` writers), and safe Pi \`settings.json\` backups
+          - Native first-class \`agy-acp/*\`, \`kiro-acp/*\`, and \`claude-acp/*\` model providers with per-model effort levels, pure thinking/thought blocks, native tool cards (\`$\` shell cards, \`→ Explored\` read/search groups, edits, \`# Todos\`, activity summaries), and token usage
           - Isolated Google Antigravity CLI profile (\`~/.agent-bridge/antigravity\`) that never touches your main terminal \`agy\` login
-          - Reuses your existing \`kiro-cli\` login
-          - Built-in account disconnect (\`/agy-logout\`, \`/kiro-logout\`, and CLI disconnect menu)
+          - Reuses your existing \`kiro-cli\` and \`claude\` logins without reading saved credentials
+          - Built-in account disconnect (\`/agy-logout\`, \`/kiro-logout\`, \`/claude-logout\`, and CLI disconnect menu)
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then

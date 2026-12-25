@@ -134,6 +134,18 @@ The [Kiro CLI ACP docs](https://kiro.dev/docs/cli/acp) say `kiro-cli acp` needs 
 
 Driving `kiro-cli acp` goes through Kiro's own interface, which is the side of the line the FAQ allows. The FAQ does not say whether an agent harness such as Claude Code counts as an "ACP compatible IDE". It is also not yet known how to keep the plugin's Kiro sign-in apart from the terminal's.
 
+## Claude Code
+
+Added in unified `agent-bridge` v0.3.0 (`core/providers/claude.ts`) so OpenCode and Pi can invoke the user's unmodified `claude` CLI directly via its native bidirectional `stream-json` protocol:
+
+- **Spawns**: `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --permission-prompt-tool stdio --permission-mode <mode>`.
+- **No `--safe-mode`**: intentionally omitted so users' existing `~/.claude/settings.json` (including local proxy / `ANTHROPIC_BASE_URL` gateway configurations and gateway model discovery) continue working untouched.
+- **Control requests (verified on Claude Code v2.1.357)**:
+  - `initialize` returns live `models[]` (with `supportedEffortLevels`), `agents[]`, and `account` metadata.
+  - `set_model` and `set_permission_mode` apply live on warm sessions.
+  - `set_effort` is rejected (`Unsupported control request subtype: set_effort`), so changing effort or agent respawns with `--resume <nativeSessionId> --effort <level>`.
+- **Credentials**: never reads `~/.claude` auth tokens or modifies `~/.claude/settings.json`. Auth checks call `claude auth status`; sign-in/out call `claude auth login` / `claude auth logout`.
+
 ## Sources
 
 - Google Antigravity terms: https://antigravity.google/terms

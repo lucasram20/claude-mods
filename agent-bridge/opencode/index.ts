@@ -1,6 +1,7 @@
 import { Model, Plugin, Provider } from '@opencode/plugin'
 import { BRIDGE_VERSION, createAgentBridge, type AgentBridgeOptions } from '../core/bridge.ts'
 import { openInBrowser } from '../core/profile.ts'
+import type { ClaudeLoginFlow, ClaudeLoginMethod } from '../core/providers/claude.ts'
 import type { KiroLoginFlow } from '../core/providers/kiro.ts'
 import { isPermissionMode, type ModelOption, type PermissionMode, type ProviderId, type ProviderStatus } from '../core/types.ts'
 import { createOpenCodePermissionHandler, type OpenCodePermissionBridgeHost } from './bridge-ui.ts'
@@ -14,8 +15,10 @@ import { AgentBridgeRpc } from './rpc.ts'
 
 export const AGY_PROVIDER_ID = 'agy-acp'
 export const KIRO_PROVIDER_ID = 'kiro-acp'
+export const CLAUDE_PROVIDER_ID = 'claude-acp'
 export const AGY_SDK_PACKAGE = '@agent-bridge/agy-acp'
 export const KIRO_SDK_PACKAGE = '@agent-bridge/kiro-acp'
+export const CLAUDE_SDK_PACKAGE = '@agent-bridge/claude-acp'
 
 const STORAGE_CATALOG_KEY = 'agent-bridge:catalog'
 const STORAGE_PREFS_KEY = 'agent-bridge:prefs'
@@ -23,6 +26,7 @@ const STORAGE_PREFS_KEY = 'agent-bridge:prefs'
 interface SavedCatalog {
   antigravity: ModelOption[]
   kiro: ModelOption[]
+  claude: ModelOption[]
 }
 
 interface SavedPrefs {
@@ -67,10 +71,13 @@ export function createOpenCodePlugin(pluginOptions: OpenCodeBridgePluginOptions 
       const defaultCwd = () => String(ctx.location.directory || process.cwd())
 
       // Restore cached models & preferences so `/models` populates immediately without blocking startup.
-      const savedCatalog = (await ctx.storage?.get(STORAGE_CATALOG_KEY).catch(() => undefined)) as SavedCatalog | undefined
+      const savedCatalog = (await ctx.storage?.get(STORAGE_CATALOG_KEY).catch(() => undefined)) as
+        | Partial<SavedCatalog>
+        | undefined
       const catalog: SavedCatalog = {
         antigravity: Array.isArray(savedCatalog?.antigravity) ? savedCatalog.antigravity : [],
         kiro: Array.isArray(savedCatalog?.kiro) ? savedCatalog.kiro : [],
+        claude: Array.isArray(savedCatalog?.claude) ? savedCatalog.claude : [],
       }
 
       const savedPrefs = (await ctx.storage?.get(STORAGE_PREFS_KEY).catch(() => undefined)) as Partial<SavedPrefs> | undefined
@@ -79,8 +86,9 @@ export function createOpenCodePlugin(pluginOptions: OpenCodeBridgePluginOptions 
         ...(typeof savedPrefs?.kiroAgent === 'string' && savedPrefs.kiroAgent ? { kiroAgent: savedPrefs.kiroAgent } : {}),
       }
 
-      const lastStatus: { antigravity?: ProviderStatus; kiro?: ProviderStatus } = {}
+      const lastStatus: { antigravity?: ProviderStatus; kiro?: ProviderStatus; claude?: ProviderStatus } = {}
       let activeKiroLogin: KiroLoginFlow | undefined
+      let activeClaudeLogin: ClaudeLoginFlow | undefined
 
       // Maps OpenCode session ID -> warm ACP bridge session ID per provider.
       const boundSessions = new Map<string, string>()
@@ -93,12 +101,14 @@ export function createOpenCodePlugin(pluginOptions: OpenCodeBridgePluginOptions 
         await ctx.storage?.set(STORAGE_PREFS_KEY, JSON.parse(JSON.stringify(prefs))).catch(() => undefined)
       }
 
-      const refreshCatalog = async (providers: readonly ProviderId[] = ['antigravity', 'kiro']) => {
+      const providerTarget = (provider: ProviderId) =>
+        provider === 'antigravity' ? bridge.antigravity : provider === 'kiro' ? bridge.kiro : bridge.claude
+
+      const refreshCatalog = async (providers: readonly ProviderId[] = ['antigravity', 'kiro', 'claude']) => {
         let changed = false
         await Promise.all(
           providers.map(async (provider) => {
-            const target = provider === 'antigravity' ? bridge.antigravity : bridge.kiro
-            const status = await target.status()
+            const status = await providerTarget(provider).status()
             lastStatus[provider] = status
             const nextModels = status.signedIn && status.models ? [...status.models] : []
             if (JSON.stringify(catalog[provider]) !== JSON.stringify(nextModels)) {
@@ -113,7 +123,7 @@ export function createOpenCodePlugin(pluginOptions: OpenCodeBridgePluginOptions 
         }
       }
 
-      // Register Antigravity (isolated ACP) and Kiro (ACP v3) as first-class OpenCode model providers.
+      // Register Antigravity (isolated ACP), Kiro (ACP v3), and Claude Code (stream-json CLI) as first-class providers.
       await ctx.provider.transform((editor) => {
         if (catalog.antigravity.length > 0) {
           editor.add({
@@ -135,6 +145,17 @@ export function createOpenCodePlugin(pluginOptions: OpenCodeBridgePluginOptions 
               package: `aisdk:${KIRO_SDK_PACKAGE}`,
             },
             models: catalog.kiro.map((model) => toOpenCodeModel(KIRO_PROVIDER_ID, model)),
+          })
+        }
+        if (catalog.claude.length > 0) {
+          editor.add({
+            info: {
+              id: Provider.ID.make(CLAUDE_PROVIDER_ID),
+              name: 'Claude Code (CLI)',
+              activation: 'enabled',
+              package: `aisdk:${CLAUDE_SDK_PACKAGE}`,
+            },
+            models: catalog.claude.map((model) => toOpenCodeModel(CLAUDE_PROVIDER_ID, model)),
           })
         }
       })
@@ -187,7 +208,7 @@ export function createOpenCodePlugin(pluginOptions: OpenCodeBridgePluginOptions 
 
       const runner: AcpLanguageModelRunner = {
         async run({ provider, modelId, prompt, effort, openCodeSessionId, kind, signal, onEvent }) {
-          const target = provider === 'antigravity' ? bridge.antigravity : bridge.kiro
+          const target = providerTarget(provider)
           const isPrimary = kind === 'primary' && Boolean(openCodeSessionId)
           const key = isPrimary && openCodeSessionId ? bindingKey(openCodeSessionId, provider) : undefined
           const existingSessionId = key ? boundSessions.get(key) : undefined
@@ -249,6 +270,17 @@ export function createOpenCodePlugin(pluginOptions: OpenCodeBridgePluginOptions 
                 cwd: defaultCwd(),
               }),
           }
+        } else if (matchesPackage(event.package, CLAUDE_SDK_PACKAGE)) {
+          event.sdk = {
+            languageModel: (modelId: string) =>
+              createAcpLanguageModel({
+                providerId: CLAUDE_PROVIDER_ID,
+                provider: 'claude',
+                modelId,
+                runner,
+                cwd: defaultCwd(),
+              }),
+          }
         }
       })
 
@@ -270,11 +302,23 @@ export function createOpenCodePlugin(pluginOptions: OpenCodeBridgePluginOptions 
             runner,
             cwd: defaultCwd(),
           })
+        } else if (providerId === CLAUDE_PROVIDER_ID) {
+          event.language = createAcpLanguageModel({
+            providerId: CLAUDE_PROVIDER_ID,
+            provider: 'claude',
+            modelId: String(event.model.modelID),
+            runner,
+            cwd: defaultCwd(),
+          })
         }
       })
 
       // Stamp the OpenCode session ID and request kind onto model requests (matching OpenCode's claude-agent plugin).
-      for (const providerID of [Provider.ID.make(AGY_PROVIDER_ID), Provider.ID.make(KIRO_PROVIDER_ID)]) {
+      for (const providerID of [
+        Provider.ID.make(AGY_PROVIDER_ID),
+        Provider.ID.make(KIRO_PROVIDER_ID),
+        Provider.ID.make(CLAUDE_PROVIDER_ID),
+      ]) {
         await ctx.session.hook(
           'model.request',
           (event) => {
@@ -308,9 +352,19 @@ export function createOpenCodePlugin(pluginOptions: OpenCodeBridgePluginOptions 
           signedIn: catalog.kiro.length > 0,
           models: catalog.kiro,
         },
+        claude: lastStatus.claude ?? {
+          provider: 'claude',
+          installed: true,
+          signedIn: catalog.claude.length > 0,
+          models: catalog.claude,
+        },
         permissionMode: prefs.permissionMode,
         ...(prefs.kiroAgent ? { kiroAgent: prefs.kiroAgent } : {}),
-        sessions: [...bridge.antigravity.listSessions(), ...bridge.kiro.listSessions()],
+        sessions: [
+          ...bridge.antigravity.listSessions(),
+          ...bridge.kiro.listSessions(),
+          ...bridge.claude.listSessions(),
+        ],
       })
 
       const rpcRegistration = await ctx.rpc.register(AgentBridgeRpc, {
@@ -435,6 +489,67 @@ export function createOpenCodePlugin(pluginOptions: OpenCodeBridgePluginOptions 
           await ctx.provider.reload()
           return { ok: true }
         },
+        claudeLoginStart: async (raw) => {
+          const args = (raw ?? {}) as { method?: ClaudeLoginMethod }
+          const status = await bridge.claude.status()
+          lastStatus.claude = status
+          if (!status.installed) {
+            return { ok: false, error: status.issue ?? 'claude CLI is not installed.' }
+          }
+          if (status.signedIn) {
+            await refreshCatalog(['claude'])
+            return {
+              ok: true,
+              alreadySignedIn: true,
+              account: status.account,
+              modelsCount: catalog.claude.length,
+            }
+          }
+          try {
+            const flow = await bridge.claude.loginStart(args)
+            activeClaudeLogin = flow
+            if (flow.url) await openUrl(flow.url).catch(() => undefined)
+            return {
+              ok: true,
+              alreadySignedIn: false,
+              ...(flow.url ? { url: flow.url } : {}),
+              instructions: flow.instructions,
+            }
+          } catch (error) {
+            return { ok: false, error: (error as Error).message }
+          }
+        },
+        claudeLoginWait: async () => {
+          const flow = activeClaudeLogin
+          activeClaudeLogin = undefined
+          if (!flow) return { ok: false, error: 'No Claude Code sign-in is currently in progress.' }
+          const result = await flow.wait
+          if (!result.ok) return { ok: false, error: result.error ?? 'Claude Code sign-in failed.' }
+          await refreshCatalog(['claude'])
+          return { ok: true, modelsCount: catalog.claude.length }
+        },
+        claudeLoginCancel: async () => {
+          activeClaudeLogin = undefined
+          await bridge.claude.resetLogin()
+          return { ok: true }
+        },
+        claudeLogout: async () => {
+          activeClaudeLogin = undefined
+          const result = await bridge.claude.logout()
+          for (const key of [...boundSessions.keys()]) {
+            if (key.endsWith(':claude')) boundSessions.delete(key)
+          }
+          if (!result.ok) return { ok: false, error: result.error ?? 'Could not disconnect Claude Code.' }
+          catalog.claude = []
+          lastStatus.claude = {
+            provider: 'claude',
+            installed: true,
+            signedIn: false,
+          }
+          await persistCatalog()
+          await ctx.provider.reload()
+          return { ok: true }
+        },
         setMode: async (raw) => {
           const mode = (raw as { permissionMode?: unknown }).permissionMode
           if (!isPermissionMode(mode)) return { ok: false, error: 'Invalid permission mode.' }
@@ -460,6 +575,12 @@ export function createOpenCodePlugin(pluginOptions: OpenCodeBridgePluginOptions 
             await bridge.kiro.closeAll()
             for (const key of [...boundSessions.keys()]) {
               if (key.endsWith(':kiro')) boundSessions.delete(key)
+            }
+          }
+          if (which === 'claude' || which === 'all') {
+            await bridge.claude.closeAll()
+            for (const key of [...boundSessions.keys()]) {
+              if (key.endsWith(':claude')) boundSessions.delete(key)
             }
           }
           return { ok: true }

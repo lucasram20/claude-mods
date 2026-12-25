@@ -178,7 +178,7 @@ const WEBFETCH_NAMES = [/^(webfetch|web_fetch|read_url_content|fetch_url|http_ge
 const WEBSEARCH_NAMES = [/^(websearch|web_search|search_web|google_search|internet_search)$/i]
 const WRITE_NAMES = [/^(write_to_file|write_file|create_file|fs_write|write)$/i]
 const EDIT_NAMES = [
-  /^(edit|edit_file|replace_file_content|multi_replace_file_content|patch|apply_patch|str_replace|modify_file)$/i,
+  /^(edit|edit_file|multi_edit|multiedit|replace_file_content|multi_replace_file_content|patch|apply_patch|str_replace|modify_file)$/i,
 ]
 const SUBAGENT_NAMES = [/^(subagent|task|invoke_subagent|use_subagent|delegate|agent)$/i]
 

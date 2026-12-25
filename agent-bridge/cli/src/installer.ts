@@ -44,6 +44,7 @@ export interface EnvironmentReport {
   piBin: BinaryCheck
   agyBin: BinaryCheck
   kiroBin: BinaryCheck
+  claudeBin: BinaryCheck
   opencodeConfig: HostConfigState
   piConfig: HostConfigState
 }
@@ -377,11 +378,12 @@ export async function fetchLatestReleaseVersion(timeoutMs = 5_000): Promise<Rele
 export async function inspectEnvironment(
   paths: InstallerPaths = resolveInstallerPaths(),
 ): Promise<EnvironmentReport> {
-  const [opencodeBin, piBin, agyBin, kiroBin] = await Promise.all([
+  const [opencodeBin, piBin, agyBin, kiroBin, claudeBin] = await Promise.all([
     probeBinary('opencode'),
     probeBinary('pi'),
     probeBinary('agy'),
     probeBinary('kiro-cli'),
+    probeBinary('claude'),
   ])
   const { opencodeConfig, piConfig } = inspectHostConfigs(paths)
   const runtimeInstalled =
@@ -403,14 +405,15 @@ export async function inspectEnvironment(
     piBin,
     agyBin,
     kiroBin,
+    claudeBin,
     opencodeConfig,
     piConfig,
   }
 }
 
 /**
- * Copies ONLY Agent Bridge's `core/`, `opencode/`, and `pi/` runtime folders into `runtimeDir`.
- * Statusline, better-diff, tests, and CLI files are intentionally excluded.
+ * Copies Agent Bridge's unified runtime folders (`core/`, `opencode/`, `pi/`, and optional Claude Code plugin folders)
+ * into `runtimeDir`. Statusline, better-diff, tests, and CLI files are intentionally excluded.
  */
 export function syncRuntimeFiles(sourceDir: string, runtimeDir: string, version?: string): void {
   const resolvedSource = resolve(sourceDir)
@@ -423,6 +426,13 @@ export function syncRuntimeFiles(sourceDir: string, runtimeDir: string, version?
       if (!existsSync(src)) {
         throw new Error(`Missing required Agent Bridge directory: ${src}`)
       }
+      rmSync(dst, { recursive: true, force: true })
+      cpSync(src, dst, { recursive: true })
+    }
+    for (const optionalDir of ['claude', '.claude-plugin', 'commands']) {
+      const src = join(resolvedSource, optionalDir)
+      const dst = join(resolvedDest, optionalDir)
+      if (!existsSync(src)) continue
       rmSync(dst, { recursive: true, force: true })
       cpSync(src, dst, { recursive: true })
     }
@@ -446,7 +456,7 @@ export function installOpenCodeAutoPlugin(
   pluginDir: string,
   runtimeOpenCodeDir: string,
   opencodeConfigPath: string,
-  version = '0.1.2',
+  version = '0.1.3',
 ): { configPath: string; pluginPath: string; backupPath?: string } {
   const resolvedPluginDir = resolve(pluginDir)
   const resolvedRuntimeDir = resolve(runtimeOpenCodeDir)

@@ -234,21 +234,25 @@ export function createAntigravityProvider(options: AntigravityProviderOptions = 
       onNotification: input.onNotification,
       onRequest: input.onRequest,
     })
-    const initialized = await client.request(
-      'initialize',
-      {
-        protocolVersion: 1,
-        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-        clientInfo,
-      },
-      waits.reply,
-    )
-    if (initialized.error) {
+    try {
+      const initialized = await client.request(
+        'initialize',
+        {
+          protocolVersion: 1,
+          clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+          clientInfo,
+        },
+        waits.reply,
+      )
+      if (initialized.error) {
+        throw new Error(explainRpc(initialized.error))
+      }
+      const version = (initialized.result as { agentInfo?: { version?: string } } | undefined)?.agentInfo?.version
+      return { client, ...(version ? { version } : {}) }
+    } catch (error) {
       await client.close()
-      throw new Error(explainRpc(initialized.error))
+      throw error
     }
-    const version = (initialized.result as { agentInfo?: { version?: string } } | undefined)?.agentInfo?.version
-    return { client, ...(version ? { version } : {}) }
   }
 
   const configureSession = async (session: ManagedSession, request: TurnRequest): Promise<void> => {

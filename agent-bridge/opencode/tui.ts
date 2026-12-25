@@ -5,6 +5,7 @@ import { AgentBridgeRpc } from './rpc.ts'
 interface StatusResponse {
   antigravity: ProviderStatus
   kiro: ProviderStatus
+  claude: ProviderStatus
   permissionMode: PermissionMode
   kiroAgent?: string
   sessions: readonly { sessionId: string; provider: string; model?: string; turns: number }[]
@@ -39,7 +40,7 @@ interface SimpleResult {
 const MODE_DESCRIPTIONS: Readonly<Record<PermissionMode, string>> = {
   supervised: 'Auto-allow workspace reads; prompt on writes and shell commands (default)',
   'auto-edits': 'Auto-allow reads and in-workspace edits; prompt on shell commands',
-  'full-access': 'Auto-approve one-time grants (Kiro autopilot on; agy allow_once)',
+  'full-access': 'Auto-approve one-time grants (Kiro autopilot on; agy & Claude Code allow_once)',
   'read-only': 'Allow workspace reads only; deny all writes and commands',
 }
 
@@ -246,6 +247,97 @@ export function createOpenCodeTuiPlugin(): Plugin.Definition {
         }
       }
 
+      const runClaudeLogin = async () => {
+        context.ui.toast.show({
+          title: 'Claude Code (CLI)',
+          message: 'Checking installed Claude Code account...',
+          variant: 'info',
+        })
+        let started: KiroStartResponse
+        try {
+          started = (await rpc().claudeLoginStart({}, loc())) as KiroStartResponse
+        } catch (error) {
+          await context.ui.dialog.alert({
+            title: 'Claude Code Sign-In Failed',
+            message: (error as Error).message,
+          })
+          return
+        }
+
+        if (!started.ok) {
+          await context.ui.dialog.alert({
+            title: 'Claude Code Unavailable',
+            message: started.error ?? 'Install Claude Code from https://code.claude.com/docs/en/setup and try again.',
+          })
+          return
+        }
+
+        if (started.alreadySignedIn) {
+          context.ui.toast.show({
+            title: 'Claude Code Ready',
+            message: `Using installed claude CLI account (${started.account ?? 'signed in'}) — ${started.modelsCount ?? 0} models in /models (provider: claude-acp).`,
+            variant: 'success',
+          })
+          return
+        }
+
+        const waitPromise = rpc().claudeLoginWait({}, loc()) as Promise<SimpleResult>
+        const proceed = await context.ui.dialog.confirm({
+          title: 'Claude Code Sign-In',
+          message: [
+            started.instructions ?? 'Complete sign-in in your browser.',
+            started.url ? `\nURL: ${started.url}` : '',
+            '\nPress Continue once you have authorized in the browser, or Cancel to abort.',
+          ]
+            .filter(Boolean)
+            .join('\n'),
+          label: { confirm: 'Continue', cancel: 'Cancel' },
+        })
+
+        if (!proceed) {
+          await rpc().claudeLoginCancel({}, loc()).catch(() => undefined)
+          context.ui.toast.show({ title: 'Claude Code Sign-In', message: 'Sign-in cancelled.', variant: 'warning' })
+          return
+        }
+
+        const finished = await waitPromise
+        if (finished.ok) {
+          context.ui.toast.show({
+            title: 'Claude Code Ready',
+            message: `Signed in! ${finished.modelsCount ?? 0} models added to /models (provider: claude-acp).`,
+            variant: 'success',
+          })
+        } else {
+          await context.ui.dialog.alert({
+            title: 'Claude Code Sign-In Failed',
+            message: finished.error ?? 'claude auth login did not complete.',
+          })
+        }
+      }
+
+      const runClaudeLogout = async () => {
+        const confirmed = await context.ui.dialog.confirm({
+          title: 'Disconnect Claude Code (`claude`)',
+          message:
+            'Sign out of `claude` on this machine and unload claude-acp models?\n\nThis runs `claude auth logout`.',
+          label: { confirm: 'Disconnect', cancel: 'Cancel' },
+        })
+        if (!confirmed) return
+        const result = (await rpc().claudeLogout({}, loc())) as SimpleResult
+        if (result.ok) {
+          context.ui.toast.show({
+            title: 'Claude Code Disconnected',
+            message: 'Signed out of claude CLI and removed claude-acp models.',
+            variant: 'info',
+          })
+        } else {
+          await context.ui.dialog.alert({
+            title: 'Claude Code Disconnect Failed',
+            message: result.error ?? 'Could not run `claude auth logout`.',
+          })
+        }
+      }
+
       const openControlPanel = async () => {
         let status: StatusResponse
         try {
@@ -270,8 +362,14 @@ export function createOpenCodeTuiPlugin(): Plugin.Definition {
             ? `Signed in (${status.kiro.account ?? 'kiro-cli'}) · ${status.kiro.models?.length ?? 0} models (kiro-acp)`
             : 'Signed out'
 
+        const claudeSummary = !status.claude?.installed
+          ? 'Not installed'
+          : status.claude.signedIn
+            ? `Signed in (${status.claude.account ?? 'claude'}) · ${status.claude.models?.length ?? 0} models (claude-acp)`
+            : 'Signed out'
+
         const choice = await context.ui.dialog.select<string>({
-          title: 'Agent Bridge — Antigravity & Kiro ACP',
+          title: 'Agent Bridge — Antigravity, Kiro & Claude Code',
           placeholder: 'Choose an action...',
           options: [
             {
@@ -304,9 +402,23 @@ export function createOpenCodeTuiPlugin(): Plugin.Definition {
                 ]
               : []),
             {
+              title: 'Claude Code: Check / Sign in (claude)',
+              value: 'claude-login',
+              description: claudeSummary,
+            },
+            ...(status.claude?.signedIn
+              ? [
+                  {
+                    title: 'Claude Code: Disconnect account (claude auth logout)',
+                    value: 'claude-logout',
+                    description: 'Sign out of installed claude CLI and unload claude-acp models',
+                  },
+                ]
+              : []),
+            {
               title: 'Refresh models in /models',
               value: 'refresh',
-              description: 'Re-probe agy acp and kiro-cli and update the OpenCode model picker',
+              description: 'Re-probe agy acp, kiro-cli, and claude and update the OpenCode model picker',
             },
             {
               title: `Permission mode: ${status.permissionMode}`,
@@ -321,9 +433,9 @@ export function createOpenCodeTuiPlugin(): Plugin.Definition {
                 : 'Uses Kiro default agent',
             },
             {
-              title: `Close warm ACP sessions (${status.sessions.length} active)`,
+              title: `Close warm sessions (${status.sessions.length} active)`,
               value: 'close',
-              description: 'Stops running agy / kiro-cli ACP background processes',
+              description: 'Stops running agy / kiro-cli / claude background processes',
             },
           ],
         })
@@ -333,11 +445,13 @@ export function createOpenCodeTuiPlugin(): Plugin.Definition {
         if (choice === 'agy-logout') return runAgyLogout()
         if (choice === 'kiro-login') return runKiroLogin()
         if (choice === 'kiro-logout') return runKiroLogout()
+        if (choice === 'claude-login') return runClaudeLogin()
+        if (choice === 'claude-logout') return runClaudeLogout()
         if (choice === 'refresh') {
           const updated = (await rpc().refresh({}, loc())) as StatusResponse
           context.ui.toast.show({
             title: 'Agent Bridge Refreshed',
-            message: `agy-acp: ${updated.antigravity.models?.length ?? 0} models · kiro-acp: ${updated.kiro.models?.length ?? 0} models`,
+            message: `agy-acp: ${updated.antigravity.models?.length ?? 0} · kiro-acp: ${updated.kiro.models?.length ?? 0} · claude-acp: ${updated.claude?.models?.length ?? 0} models`,
             variant: 'success',
           })
           return
@@ -386,8 +500,8 @@ export function createOpenCodeTuiPlugin(): Plugin.Definition {
         if (choice === 'close') {
           await rpc().closeSessions({ provider: 'all' }, loc())
           context.ui.toast.show({
-            title: 'ACP Sessions Closed',
-            message: 'All warm Antigravity and Kiro ACP processes stopped.',
+            title: 'Sessions Closed',
+            message: 'All warm Antigravity, Kiro, and Claude Code background processes stopped.',
             variant: 'info',
           })
         }
@@ -433,12 +547,30 @@ export function createOpenCodeTuiPlugin(): Plugin.Definition {
             run: () => void runKiroLogout(),
           },
           {
-            id: 'agent-bridge.menu',
-            title: 'Agent Bridge: Antigravity & Kiro ACP',
-            description: 'Manage isolated Antigravity and Kiro ACP models, sign-in, and permissions',
+            id: 'agent-bridge.claude-login',
+            title: 'Claude Code: Sign in / Check CLI account',
+            description: 'Verify or sign in to Claude Code CLI and load claude-acp models',
             group: 'Agent Bridge',
             palette: true,
-            slash: { name: 'agent-bridge', aliases: ['agy', 'kiro'] },
+            slash: { name: 'claude-login' },
+            run: () => void runClaudeLogin(),
+          },
+          {
+            id: 'agent-bridge.claude-logout',
+            title: 'Claude Code: Disconnect CLI account',
+            description: 'Sign out of claude CLI and unload claude-acp models',
+            group: 'Agent Bridge',
+            palette: true,
+            slash: { name: 'claude-logout' },
+            run: () => void runClaudeLogout(),
+          },
+          {
+            id: 'agent-bridge.menu',
+            title: 'Agent Bridge: Antigravity, Kiro & Claude Code',
+            description: 'Manage Antigravity, Kiro, and Claude Code models, sign-in, and permissions',
+            group: 'Agent Bridge',
+            palette: true,
+            slash: { name: 'agent-bridge', aliases: ['agy', 'kiro', 'claude'] },
             run: () => void openControlPanel(),
           },
         ],

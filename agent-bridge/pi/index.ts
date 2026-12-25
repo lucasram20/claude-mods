@@ -16,6 +16,8 @@ import {
   openPiControlPanel,
   runPiAntigravityLogin,
   runPiAntigravityLogout,
+  runPiClaudeLogin,
+  runPiClaudeLogout,
   runPiKiroLogin,
   runPiKiroLogout,
 } from './bridge-ui.ts'
@@ -41,6 +43,7 @@ import type {
 
 export const PI_AGY_PROVIDER = 'agy-acp'
 export const PI_KIRO_PROVIDER = 'kiro-acp'
+export const PI_CLAUDE_PROVIDER = 'claude-acp'
 
 export interface PiBridgeExtensionOptions extends AgentBridgeOptions {
   openBrowser?: (url: string) => Promise<void>
@@ -53,6 +56,7 @@ export interface PiBridgeExtensionOptions extends AgentBridgeOptions {
 interface PersistedState {
   antigravity: ModelOption[]
   kiro: ModelOption[]
+  claude: ModelOption[]
   permissionMode: PermissionMode
   kiroAgent?: string
 }
@@ -123,16 +127,17 @@ function toPiModel(option: ModelOption, api: string): PiProviderModelConfig {
 
 function loadState(file: string): PersistedState {
   try {
-    if (!existsSync(file)) return { antigravity: [], kiro: [], permissionMode: 'supervised' }
+    if (!existsSync(file)) return { antigravity: [], kiro: [], claude: [], permissionMode: 'supervised' }
     const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<PersistedState>
     return {
       antigravity: Array.isArray(parsed.antigravity) ? parsed.antigravity : [],
       kiro: Array.isArray(parsed.kiro) ? parsed.kiro : [],
+      claude: Array.isArray(parsed.claude) ? parsed.claude : [],
       permissionMode: isPermissionMode(parsed.permissionMode) ? parsed.permissionMode : 'supervised',
       ...(typeof parsed.kiroAgent === 'string' && parsed.kiroAgent ? { kiroAgent: parsed.kiroAgent } : {}),
     }
   } catch {
-    return { antigravity: [], kiro: [], permissionMode: 'supervised' }
+    return { antigravity: [], kiro: [], claude: [], permissionMode: 'supervised' }
   }
 }
 
@@ -174,7 +179,7 @@ export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {
     const state = loadState(stateFile)
 
     let currentCtx: PiExtensionContext | undefined
-    const lastStatus: { antigravity?: ProviderStatus; kiro?: ProviderStatus } = {}
+    const lastStatus: { antigravity?: ProviderStatus; kiro?: ProviderStatus; claude?: ProviderStatus } = {}
     const boundSessions = new Map<string, string>()
 
     const showDirectMessage = (text: string, details?: unknown) => {
@@ -202,7 +207,8 @@ export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {
         return writer.stream
       }
 
-      const target = provider === 'antigravity' ? bridge.antigravity : bridge.kiro
+      const target =
+        provider === 'antigravity' ? bridge.antigravity : provider === 'kiro' ? bridge.kiro : bridge.claude
       const sessionKey = `${options?.sessionId ?? 'default'}:${provider}`
       const existingSessionId = boundSessions.get(sessionKey)
       const turnCwd = currentCtx?.cwd || process.cwd()
@@ -388,7 +394,50 @@ export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {
       })
     }
 
-    const refreshCatalog = async (providers: readonly ProviderId[] = ['antigravity', 'kiro']) => {
+    const registerClaudeProvider = () => {
+      const models = state.claude.map((m) => toPiModel(m, PI_CLAUDE_PROVIDER))
+      pi.registerProvider(PI_CLAUDE_PROVIDER, {
+        name: 'Claude Code (CLI)',
+        baseUrl: 'cli://claude',
+        apiKey: 'claude-cli',
+        api: PI_CLAUDE_PROVIDER,
+        models,
+        refreshModels: async () => {
+          const status = await bridge.claude.status()
+          lastStatus.claude = status
+          state.claude = status.signedIn && status.models ? [...status.models] : []
+          saveState(stateFile, state)
+          return state.claude.map((m) => toPiModel(m, PI_CLAUDE_PROVIDER))
+        },
+        streamSimple: (model, context, options) => runAcpStream('claude', model, context, options),
+        oauth: {
+          name: 'Claude Code CLI (Installed Login)',
+          isSubscription: true,
+          async login(callbacks) {
+            const status = await bridge.claude.status()
+            if (!status.installed) throw new Error(status.issue ?? 'claude CLI is not installed.')
+            if (!status.signedIn) {
+              const flow = await bridge.claude.loginStart()
+              if (flow.url) callbacks.onAuth({ url: flow.url, instructions: flow.instructions })
+              const result = await flow.wait
+              if (!result.ok) throw new Error(result.error ?? 'Claude Code sign-in failed.')
+            }
+            await refreshCatalog(['claude'])
+            return {
+              refresh: 'claude-code-cli',
+              access: 'claude-code-cli',
+              expires: Number.MAX_SAFE_INTEGER,
+            }
+          },
+          async refreshToken(credentials) {
+            return credentials
+          },
+          getApiKey: () => 'claude-cli',
+        },
+      })
+    }
+
+    const refreshCatalog = async (providers: readonly ProviderId[] = ['antigravity', 'kiro', 'claude']) => {
       await Promise.all(
         providers.map(async (provider) => {
           if (provider === 'antigravity') {
@@ -396,11 +445,16 @@ export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {
             lastStatus.antigravity = status
             state.antigravity = status.signedIn && status.models ? [...status.models] : []
             registerAntigravityProvider()
-          } else {
+          } else if (provider === 'kiro') {
             const status = await bridge.kiro.status()
             lastStatus.kiro = status
             state.kiro = status.signedIn && status.models ? [...status.models] : []
             registerKiroProvider()
+          } else {
+            const status = await bridge.claude.status()
+            lastStatus.claude = status
+            state.claude = status.signedIn && status.models ? [...status.models] : []
+            registerClaudeProvider()
           }
         }),
       )
@@ -410,9 +464,10 @@ export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {
     // Register native Pi renderer for ACP tool calls & plans (shell cards, explored groups, diffs, todos).
     pi.registerMessageRenderer?.(PI_TOOL_BLOCK_CUSTOM_TYPE, renderPiToolBlocksMessage)
 
-    // Register both first-class ACP model providers immediately so cached models show up in /model.
+    // Register all three first-class CLI model providers immediately so cached models show up in /model.
     registerAntigravityProvider()
     registerKiroProvider()
+    registerClaudeProvider()
 
     pi.on('session_start', (event, ctx) => {
       currentCtx = ctx
@@ -472,6 +527,35 @@ export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {
       })
     }
 
+    const handleClaudeLogin = (args: string, ctx: PiExtensionContext) => {
+      currentCtx = ctx
+      const method = args.includes('--console') ? 'console' : args.includes('--sso') ? 'sso' : undefined
+      return runPiClaudeLogin(
+        bridge.claude,
+        ctx,
+        showDirectMessage,
+        openUrl,
+        method ? { method } : undefined,
+        async () => {
+          await refreshCatalog(['claude'])
+          return state.claude.length
+        },
+      )
+    }
+
+    const handleClaudeLogout = (ctx: PiExtensionContext) => {
+      currentCtx = ctx
+      return runPiClaudeLogout(bridge.claude, ctx, showDirectMessage, () => {
+        for (const key of [...boundSessions.keys()]) {
+          if (key.endsWith(':claude')) boundSessions.delete(key)
+        }
+        state.claude = []
+        lastStatus.claude = { provider: 'claude', installed: true, signedIn: false }
+        saveState(stateFile, state)
+        registerClaudeProvider()
+      })
+    }
+
     const handleControlPanel = (ctx: PiExtensionContext) => {
       currentCtx = ctx
       return openPiControlPanel(ctx, showDirectMessage, {
@@ -479,6 +563,7 @@ export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {
           await refreshCatalog()
           const agy = lastStatus.antigravity
           const kiro = lastStatus.kiro
+          const claude = lastStatus.claude
           return {
             agyLine: !agy?.installed
               ? 'not installed'
@@ -490,29 +575,40 @@ export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {
               : kiro.signedIn
                 ? `signed in (${kiro.account ?? 'kiro-cli'}) · ${state.kiro.length} models`
                 : 'signed out',
+            claudeLine: !claude?.installed
+              ? 'not installed'
+              : claude.signedIn
+                ? `signed in (${claude.account ?? 'claude'}) · ${state.claude.length} models`
+                : 'signed out',
             agySignedIn: Boolean(agy?.signedIn),
             kiroSignedIn: Boolean(kiro?.signedIn),
+            claudeSignedIn: Boolean(claude?.signedIn),
             permissionMode: state.permissionMode,
             kiroAgent: state.kiroAgent ?? 'default',
             kiroAgents: (kiro?.agents ?? []).map((a) => a.id),
-            activeSessions: bridge.antigravity.listSessions().length + bridge.kiro.listSessions().length,
+            activeSessions:
+              bridge.antigravity.listSessions().length +
+              bridge.kiro.listSessions().length +
+              bridge.claude.listSessions().length,
           }
         },
         agyLogin: () => handleAgyLogin(ctx),
         agyLogout: () => handleAgyLogout(ctx),
         kiroLogin: () => handleKiroLogin('', ctx),
         kiroLogout: () => handleKiroLogout(ctx),
+        claudeLogin: () => handleClaudeLogin('', ctx),
+        claudeLogout: () => handleClaudeLogout(ctx),
         refresh: async () => {
           await refreshCatalog()
           ctx.ui.notify(
-            `Refreshed models — agy-acp: ${state.antigravity.length}, kiro-acp: ${state.kiro.length}`,
+            `Refreshed models — agy-acp: ${state.antigravity.length}, kiro-acp: ${state.kiro.length}, claude-acp: ${state.claude.length}`,
             'info',
           )
         },
         setMode: async (mode) => {
           state.permissionMode = mode
           saveState(stateFile, state)
-          ctx.ui.notify(`ACP permission mode set to ${mode}.`, 'info')
+          ctx.ui.notify(`Agent Bridge permission mode set to ${mode}.`, 'info')
         },
         setKiroAgent: async (agent) => {
           state.kiroAgent = agent || undefined
@@ -522,7 +618,7 @@ export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {
         closeSessions: async () => {
           await bridge.closeAll()
           boundSessions.clear()
-          ctx.ui.notify('Closed all warm Antigravity and Kiro ACP sessions.', 'info')
+          ctx.ui.notify('Closed all warm Antigravity, Kiro, and Claude Code sessions.', 'info')
         },
       })
     }
@@ -547,18 +643,33 @@ export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {
       handler: (_args, ctx) => handleKiroLogout(ctx),
     })
 
+    pi.registerCommand('claude-login', {
+      description: 'Check or sign in to Claude Code CLI and load claude-acp models',
+      handler: (args, ctx) => handleClaudeLogin(args, ctx),
+    })
+
+    pi.registerCommand('claude-logout', {
+      description: 'Disconnect Claude Code CLI account (`claude auth logout`) and unload claude-acp models',
+      handler: (_args, ctx) => handleClaudeLogout(ctx),
+    })
+
     pi.registerCommand('agent-bridge', {
-      description: 'Open Antigravity & Kiro ACP control panel (sign-in, models, permissions)',
+      description: 'Open Antigravity, Kiro & Claude Code control panel (sign-in, models, permissions)',
       handler: (_args, ctx) => handleControlPanel(ctx),
     })
 
     pi.registerCommand('agy', {
-      description: 'Open Agent Bridge control panel for Antigravity & Kiro ACP',
+      description: 'Open Agent Bridge control panel for Antigravity, Kiro & Claude Code',
       handler: (_args, ctx) => handleControlPanel(ctx),
     })
 
     pi.registerCommand('kiro', {
-      description: 'Open Agent Bridge control panel for Antigravity & Kiro ACP',
+      description: 'Open Agent Bridge control panel for Antigravity, Kiro & Claude Code',
+      handler: (_args, ctx) => handleControlPanel(ctx),
+    })
+
+    pi.registerCommand('claude', {
+      description: 'Open Agent Bridge control panel for Antigravity, Kiro & Claude Code',
       handler: (_args, ctx) => handleControlPanel(ctx),
     })
 

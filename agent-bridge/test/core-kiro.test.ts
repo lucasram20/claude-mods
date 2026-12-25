@@ -65,8 +65,12 @@ test('does not call --list-models while signed out, then discovers models and ag
   assert.equal(after.defaultModel, 'auto')
   assert.deepEqual(
     after.models?.map((m) => m.id),
-    ['auto', 'claude-sonnet-5.5', 'claude-opus-5.5', 'claude-haiku-5.5'],
+    ['auto', 'claude-sonnet-5.6', 'claude-sonnet-5.5', 'claude-opus-5.5', 'claude-haiku-5.5'],
   )
+  const sonnet56 = after.models?.find((m) => m.id === 'claude-sonnet-5.6')
+  assert.deepEqual(sonnet56?.effortLevels, ['low', 'medium', 'high', 'xhigh', 'max'])
+  assert.equal(sonnet56?.defaultEffort, 'medium')
+  assert.equal(sonnet56?.contextWindow, 1_000_000)
   const haiku = after.models?.find((m) => m.id === 'claude-haiku-5.5')
   assert.deepEqual(haiku?.effortLevels, ['low', 'medium', 'high', 'xhigh', 'max'])
   assert.equal(haiku?.contextWindow, 500_000)
