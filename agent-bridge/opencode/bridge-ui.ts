@@ -31,7 +31,9 @@ export interface PermissionBridgeWaits {
   pollMs: number
 }
 
-const DEFAULT_WAITS: PermissionBridgeWaits = { formMs: 300_000, pollMs: 500 }
+// Wait up to 15 minutes on interactive forms (e.g. Kiro turn_approval diffs on long tasks)
+// so stepping away does not prematurely cancel a completed turn.
+const DEFAULT_WAITS: PermissionBridgeWaits = { formMs: 900_000, pollMs: 500 }
 const SESSION_APPROVE_PREFIX = 'session::'
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -98,7 +100,8 @@ export function createOpenCodePermissionHandler(
 
     if (choices.length === 0) return { outcome: 'cancelled' }
 
-    const providerLabel = prompt.provider === 'antigravity' ? 'Antigravity' : 'Kiro'
+    const providerLabel =
+      prompt.provider === 'antigravity' ? 'Antigravity' : prompt.provider === 'kiro' ? 'Kiro' : 'Claude Code'
     const formID = await host.createChoiceForm({
       title: `${providerLabel}: ${prompt.title}`,
       description: prompt.detail ?? prompt.title,
@@ -111,7 +114,13 @@ export function createOpenCodePermissionHandler(
         await host.cancelForm(formID, 'The ACP turn was cancelled.').catch(() => undefined)
         return { outcome: 'cancelled' }
       }
-      const state = await host.getFormState(formID)
+      let state: 'pending' | { choice: string } | { cancelled: true } = 'pending'
+      try {
+        state = await host.getFormState(formID)
+      } catch {
+        // Ignore transient poll errors while the form remains active.
+        state = 'pending'
+      }
       if (typeof state !== 'string') {
         if ('cancelled' in state) return { outcome: 'cancelled' }
         if (state.choice.startsWith(SESSION_APPROVE_PREFIX)) {

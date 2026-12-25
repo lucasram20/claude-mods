@@ -196,6 +196,40 @@ const handlePrompt = async (request) => {
       ],
     })
     decisionLabel = res?.result?.outcome?.optionId ?? res?.result?.outcome?.outcome ?? 'none'
+  } else if (text.includes('__CLOUD_AND_DIFF__')) {
+    sendNotification('session/update', {
+      sessionId,
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'cloud-1',
+        title: 'Fetch cloud config',
+        kind: 'fetch',
+        status: 'in_progress',
+        _meta: { kiro: { toolId: 'fetch_cloud_config' } },
+      },
+    })
+    sendNotification('session/update', {
+      sessionId,
+      update: { sessionUpdate: 'tool_call_update', toolCallId: 'cloud-1', status: 'completed' },
+    })
+    sendNotification('session/update', {
+      sessionId,
+      update: {
+        sessionUpdate: 'plan_update',
+        entries: [{ content: 'Check logs', status: 'completed' }],
+      },
+    })
+    sendNotification('session/update', {
+      sessionId,
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'diff-1',
+        title: 'Edit file',
+        kind: 'edit',
+        status: 'completed',
+        content: [{ type: 'diff', path: 'file:///c%3A/Users/demo/fetch-opgg.ts', oldText: 'a', newText: 'b' }],
+      },
+    })
   } else if (text.includes('__TURN_REVIEW__')) {
     const res = await askClient('session/request_permission', {
       sessionId,
@@ -207,7 +241,7 @@ const handlePrompt = async (request) => {
       _meta: {
         kiro: {
           type: 'turn_approval',
-          files: ['src/a.ts', { path: 'file://src/b.ts' }],
+          files: ['src/a.ts', { path: 'file://src/b.ts' }, 'file:///c%3A/Users/demo/c.ts'],
         },
       },
       options: [

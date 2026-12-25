@@ -79,10 +79,19 @@ const NOISY_INPUT_KEYS = new Set([
 export function normalizeAcpPath(raw: string): string {
   let trimmed = raw.trim()
   if (trimmed.startsWith('file://')) {
-    try {
-      trimmed = decodeURIComponent(new URL(trimmed).pathname)
-    } catch {
-      trimmed = trimmed.slice('file://'.length)
+    if (trimmed.startsWith('file:///')) {
+      try {
+        trimmed = decodeURIComponent(new URL(trimmed).pathname)
+      } catch {
+        trimmed = trimmed.slice('file://'.length)
+      }
+    } else {
+      const rest = trimmed.slice('file://'.length)
+      try {
+        trimmed = decodeURIComponent(rest)
+      } catch {
+        trimmed = rest
+      }
     }
   }
   if (/^\/[A-Za-z]:[\\/]/.test(trimmed)) {

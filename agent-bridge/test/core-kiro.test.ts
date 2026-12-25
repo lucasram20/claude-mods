@@ -176,8 +176,27 @@ test('never auto-grants Kiro persistent allow_always and surfaces turn_approval 
   })
   assert.equal(reviews.length, 1)
   assert.equal(reviews[0]?.isTurnReview, true)
-  assert.deepEqual(reviews[0]?.files, ['src/a.ts', 'src/b.ts'])
+  assert.deepEqual(reviews[0]?.files, ['src/a.ts', 'src/b.ts', 'c:/Users/demo/c.ts'])
   assert.match(reviewed.text, /perm=accept_changes/)
+})
+
+test('drops Kiro fetch_cloud_config tool calls, handles plan_update, and decodes file:// diff URIs', async (context) => {
+  const { provider, workspaceDir, signIn } = setupKiro(context)
+  await signIn()
+
+  const plans: string[] = []
+  const result = await provider.runTurn({
+    prompt: '__CLOUD_AND_DIFF__',
+    cwd: workspaceDir,
+    onEvent: (event) => {
+      if (event.type === 'plan') plans.push(...event.entries.map((e) => e.content))
+    },
+  })
+  assert.equal(result.toolCalls.some((t) => t.id === 'cloud-1'), false)
+  assert.deepEqual(plans, ['Check logs'])
+  const diffCall = result.toolCalls.find((t) => t.id === 'diff-1')
+  assert.equal(diffCall?.diffs?.[0]?.path, 'c:/Users/demo/fetch-opgg.ts')
+  assert.match(diffCall?.output ?? '', /\[diff: c:\/Users\/demo\/fetch-opgg\.ts\]/)
 })
 
 test('cancels an active Kiro prompt via AbortSignal', async (context) => {

@@ -12,7 +12,7 @@ import {
 
 declare const __AGENT_BRIDGE_CLI_VERSION__: string | undefined
 
-const VERSION = typeof __AGENT_BRIDGE_CLI_VERSION__ === 'string' ? __AGENT_BRIDGE_CLI_VERSION__ : '0.1.5'
+const VERSION = typeof __AGENT_BRIDGE_CLI_VERSION__ === 'string' ? __AGENT_BRIDGE_CLI_VERSION__ : '0.1.6'
 
 function printHelp(): void {
   process.stdout.write(

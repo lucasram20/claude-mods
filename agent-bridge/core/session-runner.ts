@@ -30,6 +30,7 @@ export interface ManagedSession {
   configOptions: AcpConfigOption[]
   configUpdateCount: number
   configWaiters: Set<() => void>
+  hiddenToolCallIds: Set<string>
   model?: string
   agent?: string
   effort?: string
@@ -185,7 +186,7 @@ function combineToolOutputs(contentText: string, rawOutputText: string): string 
 }
 
 function formatDiffSnippet(path: string, oldText: string | undefined, newText: string | undefined): string {
-  const header = `[diff: ${path}]`
+  const header = `[diff: ${normalizeAcpPath(path)}]`
   if (oldText === undefined && newText === undefined) return header
   const oldLines = (oldText ?? '').split(/\r?\n/).slice(0, 20).map((line) => `- ${line}`)
   const newLines = (newText ?? '').split(/\r?\n/).slice(0, 20).map((line) => `+ ${line}`)
@@ -443,11 +444,19 @@ export function createSessionPool(options: SessionPoolOptions) {
     const turn = session.activeTurn
     if (!turn) return
 
+    const emitEvent = (event: TurnEvent) => {
+      try {
+        turn.onEvent?.(event)
+      } catch {
+        // Never break an active ACP session if a host UI listener throws.
+      }
+    }
+
     if (kind === 'agent_message_chunk' || kind === 'agent_message') {
       const text = extractChunkText(update.content)
       if (text) {
         turn.text += text
-        turn.onEvent?.({ type: 'text', text })
+        emitEvent({ type: 'text', text })
       }
       return
     }
@@ -456,7 +465,7 @@ export function createSessionPool(options: SessionPoolOptions) {
       const text = extractChunkText(update.content)
       if (text) {
         turn.thoughts += text
-        turn.onEvent?.({ type: 'thought', text })
+        emitEvent({ type: 'thought', text })
       }
       return
     }
@@ -465,7 +474,7 @@ export function createSessionPool(options: SessionPoolOptions) {
       const usage = extractUsage(update)
       if (usage) {
         turn.usage = mergeUsage(turn.usage, usage)
-        turn.onEvent?.({ type: 'usage', usage: turn.usage! })
+        emitEvent({ type: 'usage', usage: turn.usage! })
       }
       return
     }
@@ -474,12 +483,12 @@ export function createSessionPool(options: SessionPoolOptions) {
       const kiroUsage = extractKiroBreakdownUsage(update._meta)
       if (kiroUsage) {
         turn.usage = mergeUsage(turn.usage, kiroUsage)
-        turn.onEvent?.({ type: 'usage', usage: turn.usage! })
+        emitEvent({ type: 'usage', usage: turn.usage! })
       }
       return
     }
 
-    if (kind === 'plan' && Array.isArray(update.entries)) {
+    if ((kind === 'plan' || kind === 'plan_update') && Array.isArray(update.entries)) {
       const entries: PlanEntry[] = []
       for (const rawEntry of update.entries) {
         const entry = asRecord(rawEntry)
@@ -489,13 +498,24 @@ export function createSessionPool(options: SessionPoolOptions) {
         entries.push({ content, status })
       }
       if (entries.length > 0) {
-        turn.onEvent?.({ type: 'plan', entries })
+        emitEvent({ type: 'plan', entries })
       }
       return
     }
 
-    if (kind === 'tool_call' || kind === 'tool_call_update') {
+    if (kind === 'tool_call' || kind === 'tool_call_update' || kind === 'tool_call_content_chunk') {
       const toolCallId = typeof update.toolCallId === 'string' ? update.toolCallId : `call-${turn.toolCalls.size + 1}`
+      // Drop Kiro's internal `fetch_cloud_config` background tool calls (matching T3 Code).
+      const kiroMeta = asRecord(asRecord(update._meta)?.kiro)
+      if (session.provider === 'kiro' && kiroMeta?.toolId === 'fetch_cloud_config') {
+        session.hiddenToolCallIds.add(toolCallId)
+      }
+      if (session.hiddenToolCallIds.has(toolCallId)) {
+        if (update.status === 'completed' || update.status === 'failed') {
+          session.hiddenToolCallIds.delete(toolCallId)
+        }
+        return
+      }
       const existing = turn.toolCalls.get(toolCallId)
       const name = (typeof update.name === 'string' && update.name.trim()) || existing?.name
       const title =
@@ -524,7 +544,7 @@ export function createSessionPool(options: SessionPoolOptions) {
         ...(isError ? { isError } : {}),
       }
       turn.toolCalls.set(toolCallId, recorded)
-      turn.onEvent?.({
+      emitEvent({
         type: 'tool_call',
         toolCallId,
         ...(name ? { name } : {}),
@@ -608,6 +628,7 @@ export function createSessionPool(options: SessionPoolOptions) {
       configOptions: opened.configOptions,
       configUpdateCount: 0,
       configWaiters: new Set(),
+      hiddenToolCallIds: new Set(),
       permissionMode: request.permissionMode ?? 'supervised',
       sessionApproved: false,
       createdAt: now,

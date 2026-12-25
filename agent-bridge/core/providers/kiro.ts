@@ -123,7 +123,7 @@ const DEFAULT_WAITS = {
   reply: 30_000,
   loginStart: 30_000,
   loginFinish: 300_000,
-  prompt: 600_000,
+  prompt: 1_800_000,
   idle: 15 * 60_000,
 }
 
@@ -356,25 +356,29 @@ export function createKiroProvider(options: KiroProviderOptions = {}): KiroProvi
       onNotification: input.onNotification,
       onRequest: input.onRequest,
     })
-    const initialized = await client.request(
-      'initialize',
-      {
-        protocolVersion: 1,
-        // Opt into Kiro's v2 hooks so Kiro executes user hooks natively instead of forwarding `_kiro/hooks/*` requests.
-        clientCapabilities: {
-          fs: { readTextFile: false, writeTextFile: false },
-          terminal: false,
-          _meta: { kiro: { hooks: { enabled: true, v2: true } } },
+    try {
+      const initialized = await client.request(
+        'initialize',
+        {
+          protocolVersion: 1,
+          // Opt into Kiro's v2 hooks so Kiro executes user hooks natively instead of forwarding `_kiro/hooks/*` requests.
+          clientCapabilities: {
+            fs: { readTextFile: false, writeTextFile: false },
+            terminal: false,
+            _meta: { kiro: { hooks: { enabled: true, v2: true } } },
+          },
+          clientInfo,
         },
-        clientInfo,
-      },
-      waits.reply,
-    )
-    if (initialized.error) {
+        waits.reply,
+      )
+      if (initialized.error) {
+        throw new Error(explainRpc(initialized.error))
+      }
+      return { client }
+    } catch (error) {
       await client.close()
-      throw new Error(explainRpc(initialized.error))
+      throw error
     }
-    return { client }
   }
 
   const probeAcpMetadata = async (): Promise<{
@@ -452,15 +456,18 @@ export function createKiroProvider(options: KiroProviderOptions = {}): KiroProvi
     const effortOption = findOption(session.configOptions, KIRO_EFFORT_CONFIG_ID)
     if (request.effort && effortOption) {
       const allowed = flattenSelectOptions(effortOption).map((entry) => entry.value)
-      if (allowed.length > 0 && !allowed.includes(request.effort)) {
-        throw new Error(
-          `Kiro effort "${request.effort}" is not supported by ${session.model ?? 'this model'}. Available: ${allowed.join(', ')}`,
-        )
+      if (allowed.length === 0 || allowed.includes(request.effort)) {
+        if (effortOption.currentValue !== request.effort) {
+          // Match T3 Code: keep Kiro's level rather than failing the turn if effort write is rejected mid-switch.
+          await setSessionConfigOption(session, KIRO_EFFORT_CONFIG_ID, request.effort, waits.reply)
+            .then(() => {
+              session.effort = request.effort
+            })
+            .catch(() => undefined)
+        } else {
+          session.effort = request.effort
+        }
       }
-      if (effortOption.currentValue !== request.effort) {
-        await setSessionConfigOption(session, KIRO_EFFORT_CONFIG_ID, request.effort, waits.reply)
-      }
-      session.effort = request.effort
     } else if (!session.effort && typeof effortOption?.currentValue === 'string') {
       session.effort = effortOption.currentValue
     }

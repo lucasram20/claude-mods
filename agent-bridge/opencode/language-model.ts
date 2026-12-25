@@ -175,6 +175,26 @@ function readEffortOption(
 }
 
 /**
+ * Maps ACP `stopReason` values to AI SDK V3 `finishReason.unified`.
+ * OpenCode v2 throws `Session.StepFailedError: The provider response ended with an unknown finish reason`
+ * when a provider emits `unified: 'other'`, so cancelled/aborted/vendor-specific values map safely.
+ */
+export function mapAcpFinishReason(stopReason: string): {
+  unified: 'stop' | 'length' | 'content-filter'
+  raw: string
+} {
+  const raw = (stopReason || 'end_turn').trim()
+  const lower = raw.toLowerCase()
+  if (lower === 'max_tokens' || lower === 'max_turn_requests' || lower === 'length') {
+    return { unified: 'length', raw }
+  }
+  if (lower === 'refusal' || lower === 'content_filter' || lower === 'content-filter') {
+    return { unified: 'content-filter', raw }
+  }
+  return { unified: 'stop', raw }
+}
+
+/**
  * AI SDK V3 LanguageModel backed directly by unmodified `agy acp` or `kiro-cli acp`.
  * OpenCode renders reasoning, tool progress, and streamed text natively in its chat UI
  * while the vendor CLI executes its own ACP runtime and tools.
@@ -360,10 +380,7 @@ export function createAcpLanguageModel(config: AcpLanguageModelOptions): Languag
                 }
                 controller.enqueue({
                   type: 'finish',
-                  finishReason: {
-                    unified: result.stopReason === 'cancelled' ? 'other' : 'stop',
-                    raw: result.stopReason,
-                  },
+                  finishReason: mapAcpFinishReason(result.stopReason),
                   usage: toOpenCodeUsage(result.usage),
                 })
                 controller.close()

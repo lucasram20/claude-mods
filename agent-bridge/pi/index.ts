@@ -279,6 +279,15 @@ export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {
                 { triggerTurn: false },
               )
             }
+            const stop = (result.stopReason || '').toLowerCase()
+            if (options?.signal?.aborted || stop === 'cancelled' || stop === 'canceled' || stop === 'abort' || stop === 'aborted') {
+              writer.fail(new Error('Turn cancelled.'), true)
+              return
+            }
+            if (stop === 'max_tokens' || stop === 'max_turn_requests' || stop === 'length') {
+              writer.done('length')
+              return
+            }
             writer.done('stop')
           },
           (error: unknown) => {

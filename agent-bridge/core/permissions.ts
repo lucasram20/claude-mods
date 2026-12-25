@@ -1,5 +1,6 @@
 import { lstatSync, realpathSync } from 'node:fs'
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path'
+import { normalizeAcpPath } from './tool-normalize.ts'
 import type {
   PermissionDecision,
   PermissionMode,
@@ -47,7 +48,7 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
 
 function checkablePath(value: unknown): string | undefined {
   if (typeof value !== 'string' || value.trim().length === 0 || value.includes('\0')) return undefined
-  const trimmed = value.startsWith('file://') ? value.slice('file://'.length) : value
+  const trimmed = normalizeAcpPath(value)
   if (isAbsolute(trimmed)) return trimmed
   if (trimmed.startsWith('~') || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(trimmed)) return undefined
   if (sep === '/' && trimmed.includes('\\')) return undefined
@@ -196,7 +197,7 @@ export function parsePermissionPrompt(
     for (const entry of kiroMeta.files) {
       const path = typeof entry === 'string' ? entry : asRecord(entry)?.path
       if (typeof path !== 'string' || !path.trim()) continue
-      const normalized = path.startsWith('file://') ? path.slice('file://'.length) : path
+      const normalized = normalizeAcpPath(path)
       if (seen.has(normalized)) continue
       seen.add(normalized)
       files.push(normalized)

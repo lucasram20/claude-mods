@@ -15,7 +15,12 @@ import {
   KIRO_PROVIDER_ID,
   KIRO_SDK_PACKAGE,
 } from '../opencode/index.ts'
-import { extractPromptContent, HEADER_REQUEST_KIND, HEADER_SESSION_ID } from '../opencode/language-model.ts'
+import {
+  extractPromptContent,
+  HEADER_REQUEST_KIND,
+  HEADER_SESSION_ID,
+  mapAcpFinishReason,
+} from '../opencode/language-model.ts'
 import { createOpenCodeTuiPlugin } from '../opencode/tui.ts'
 import { normalizeAcpToolCall, normalizePlanTodos } from '../core/tool-normalize.ts'
 
@@ -540,4 +545,14 @@ test('extracts base64 image attachments for OpenCode vision-capable models', () 
   assert.deepEqual(parsed.images, [
     { data: Buffer.from(bytes).toString('base64'), mimeType: 'image/png', filename: 'shot.png' },
   ])
+})
+
+test('never maps ACP stop reasons to OpenCode-fatal "other" finishReason', () => {
+  for (const reason of ['end_turn', 'stop', 'cancelled', 'canceled', 'abort', 'aborted', 'mystery_reason', '']) {
+    const mapped = mapAcpFinishReason(reason)
+    assert.equal(mapped.unified, 'stop', `expected stop for ${reason}`)
+  }
+  assert.equal(mapAcpFinishReason('max_tokens').unified, 'length')
+  assert.equal(mapAcpFinishReason('max_turn_requests').unified, 'length')
+  assert.equal(mapAcpFinishReason('refusal').unified, 'content-filter')
 })
