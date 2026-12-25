@@ -456,7 +456,7 @@ export function installOpenCodeAutoPlugin(
   pluginDir: string,
   runtimeOpenCodeDir: string,
   opencodeConfigPath: string,
-  version = '0.1.4',
+  version = '0.1.5',
 ): { configPath: string; pluginPath: string; backupPath?: string } {
   const resolvedPluginDir = resolve(pluginDir)
   const resolvedRuntimeDir = resolve(runtimeOpenCodeDir)

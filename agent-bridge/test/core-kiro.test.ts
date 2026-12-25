@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
-import { createKiroProvider } from '../core/providers/kiro.ts'
+import { createKiroProvider, parseKiroModelList, parseKiroModelMeta } from '../core/providers/kiro.ts'
 import type { PermissionPrompt } from '../core/types.ts'
 
 const FAKE_KIRO = [process.execPath, join(import.meta.dirname, 'fixtures', 'fake-kiro.mjs')] as const
@@ -194,4 +194,55 @@ test('cancels an active Kiro prompt via AbortSignal', async (context) => {
     },
   })
   assert.equal(result.stopReason, 'cancelled')
+})
+
+test('prefers live _meta.kiro effort metadata and marks vision-capable Claude, GPT-5.6, Grok 4.7 and Kimi K3 models', () => {
+  const sessionResult = {
+    configOptions: [
+      {
+        id: 'model',
+        type: 'select',
+        options: [
+          {
+            value: 'claude-opus-4.7',
+            _meta: { kiro: { hasEffort: true, effortLevels: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffortLevel: 'xhigh' } },
+          },
+          {
+            value: 'claude-opus-4.6',
+            _meta: { kiro: { hasEffort: true, effortLevels: ['low', 'medium', 'high', 'max'], defaultEffortLevel: 'high' } },
+          },
+          { value: 'deepseek-3.2', _meta: { kiro: { hasEffort: false } } },
+        ],
+      },
+    ],
+  }
+  const meta = parseKiroModelMeta(sessionResult)
+  const { models } = parseKiroModelList(
+    JSON.stringify({
+      default_model: 'auto',
+      models: [
+        { model_id: 'claude-opus-4.7', context_window_tokens: 1_000_000 },
+        { model_id: 'claude-opus-4.6', context_window_tokens: 1_000_000 },
+        { model_id: 'claude-haiku-4.5', context_window_tokens: 200_000 },
+        { model_id: 'gpt-5.6-sol', context_window_tokens: 986_000 },
+        { model_id: 'grok-4.7', context_window_tokens: 500_000 },
+        { model_id: 'kimi-k3', context_window_tokens: 1_000_000 },
+        { model_id: 'amazon-ergo', context_window_tokens: 1_000_000 },
+        { model_id: 'deepseek-3.2', context_window_tokens: 164_000 },
+      ],
+    }),
+    meta,
+  )
+  const opus47 = models.find((m) => m.id === 'claude-opus-4.7')
+  assert.equal(opus47?.defaultEffort, 'xhigh')
+  assert.deepEqual(opus47?.input, ['text', 'image'])
+  const opus46 = models.find((m) => m.id === 'claude-opus-4.6')
+  assert.deepEqual(opus46?.effortLevels, ['low', 'medium', 'high', 'max'])
+  assert.deepEqual(opus46?.input, ['text', 'image'])
+  for (const id of ['claude-haiku-4.5', 'gpt-5.6-sol', 'grok-4.7', 'kimi-k3']) {
+    assert.deepEqual(models.find((m) => m.id === id)?.input, ['text', 'image'], `${id} should report vision`)
+  }
+  assert.equal(models.find((m) => m.id === 'amazon-ergo')?.input, undefined)
+  assert.equal(models.find((m) => m.id === 'deepseek-3.2')?.effortLevels, undefined)
+  assert.equal(models.find((m) => m.id === 'deepseek-3.2')?.input, undefined)
 })

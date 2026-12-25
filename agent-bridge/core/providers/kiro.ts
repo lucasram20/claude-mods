@@ -37,28 +37,85 @@ const GROK_47_EFFORT = ['low', 'medium', 'high', 'xhigh'] as const
 const KIMI_K3_EFFORT = ['low', 'high', 'max'] as const
 
 /**
- * Known reasoning effort levels per Kiro model ID (verified against `kiro-cli` 3.10.1 ACP v3
- * `session/set_config_option` responses, since `--list-models` does not advertise effort tiers).
+ * Fallback effort tiers and verified vision support per Kiro model ID.
+ * `status()` prefers live `_meta.kiro.{ effortLevels, defaultEffortLevel }` from `session/new`
+ * whenever `kiro-cli` reports it, falling back to these values for older CLIs or fixtures.
  */
-const KNOWN_EFFORT: Readonly<
-  Record<string, { levels: readonly string[]; defaultLevel: string; supportsVision?: boolean }>
-> = {
+const KNOWN_EFFORT: Readonly<Record<string, { levels: readonly string[]; defaultLevel: string }>> = {
   'claude-fable-5.1': { levels: CLAUDE_EFFORT, defaultLevel: 'high' },
-  'claude-opus-5.5': { levels: CLAUDE_EFFORT, defaultLevel: 'high' },
+  'claude-opus-5.5': { levels: CLAUDE_EFFORT, defaultLevel: 'medium' },
   'claude-opus-5': { levels: CLAUDE_EFFORT, defaultLevel: 'high' },
   'claude-opus-4.8': { levels: CLAUDE_EFFORT, defaultLevel: 'high' },
-  'claude-opus-4.7': { levels: CLAUDE_EFFORT, defaultLevel: 'high' },
+  'claude-opus-4.7': { levels: CLAUDE_EFFORT, defaultLevel: 'xhigh' },
   'claude-opus-4.6': { levels: CLAUDE_46_EFFORT, defaultLevel: 'high' },
-  'claude-sonnet-5.6': { levels: CLAUDE_EFFORT, defaultLevel: 'medium', supportsVision: true },
+  'claude-sonnet-5.6': { levels: CLAUDE_EFFORT, defaultLevel: 'medium' },
   'claude-sonnet-5.5': { levels: CLAUDE_EFFORT, defaultLevel: 'high' },
   'claude-sonnet-5': { levels: CLAUDE_EFFORT, defaultLevel: 'high' },
   'claude-sonnet-4.6': { levels: CLAUDE_46_EFFORT, defaultLevel: 'high' },
-  'claude-haiku-5.5': { levels: CLAUDE_EFFORT, defaultLevel: 'high' },
+  'claude-haiku-5.5': { levels: CLAUDE_EFFORT, defaultLevel: 'medium' },
   'gpt-5.6-sol': { levels: GPT_56_EFFORT, defaultLevel: 'high' },
   'gpt-5.6-terra': { levels: GPT_56_EFFORT, defaultLevel: 'high' },
   'gpt-5.6-luna': { levels: GPT_56_EFFORT, defaultLevel: 'high' },
   'grok-4.7': { levels: GROK_47_EFFORT, defaultLevel: 'high' },
   'kimi-k3': { levels: KIMI_K3_EFFORT, defaultLevel: 'max' },
+}
+
+/** Models confirmed to accept image inputs through `kiro-cli acp` (`promptCapabilities.image: true`). */
+const VISION_MODELS = new Set([
+  'claude-fable-5.1',
+  'claude-sonnet-5.6',
+  'claude-opus-5.5',
+  'claude-sonnet-5.5',
+  'claude-haiku-5.5',
+  'claude-opus-5',
+  'claude-sonnet-5',
+  'claude-opus-4.8',
+  'claude-opus-4.7',
+  'claude-opus-4.6',
+  'claude-sonnet-4.6',
+  'claude-opus-4.5',
+  'claude-sonnet-4.5',
+  'claude-haiku-4.5',
+  'gpt-5.6-sol',
+  'gpt-5.6-terra',
+  'gpt-5.6-luna',
+  'grok-4.7',
+  'kimi-k3',
+])
+
+interface LiveKiroModelMeta {
+  hasEffort?: boolean
+  effortLevels?: readonly string[]
+  defaultEffort?: string
+}
+
+/** Parses `_meta.kiro` effort metadata attached to each model option in Kiro ACP v3 `session/new`. */
+export function parseKiroModelMeta(sessionResult: unknown): Map<string, LiveKiroModelMeta> {
+  const map = new Map<string, LiveKiroModelMeta>()
+  const modelOpt = extractConfigOptions(sessionResult).find(
+    (option) => option.id === KIRO_MODEL_CONFIG_ID && option.type === 'select',
+  )
+  if (!modelOpt || !Array.isArray(modelOpt.options)) return map
+  for (const raw of modelOpt.options) {
+    const entry = raw as { value?: unknown; _meta?: { kiro?: Record<string, unknown> } }
+    if (typeof entry.value !== 'string' || !entry.value.trim()) continue
+    const kiroMeta = entry._meta?.kiro
+    if (!kiroMeta || typeof kiroMeta !== 'object') continue
+    const hasEffort = kiroMeta.hasEffort === true ? true : kiroMeta.hasEffort === false ? false : undefined
+    const effortLevels = Array.isArray(kiroMeta.effortLevels)
+      ? kiroMeta.effortLevels.filter((level): level is string => typeof level === 'string' && level.trim().length > 0)
+      : undefined
+    const defaultEffort =
+      typeof kiroMeta.defaultEffortLevel === 'string' && kiroMeta.defaultEffortLevel.trim()
+        ? kiroMeta.defaultEffortLevel.trim()
+        : undefined
+    map.set(entry.value.trim(), {
+      ...(hasEffort !== undefined ? { hasEffort } : {}),
+      ...(effortLevels && effortLevels.length > 0 ? { effortLevels } : {}),
+      ...(defaultEffort ? { defaultEffort } : {}),
+    })
+  }
+  return map
 }
 
 const DEFAULT_WAITS = {
@@ -189,8 +246,11 @@ export function parseKiroWhoami(
   return { signedIn: true, account: label }
 }
 
-/** Parses `kiro-cli chat --list-models --format json`. */
-export function parseKiroModelList(stdout: string): { models: ModelOption[]; defaultModel?: string } {
+/** Parses `kiro-cli chat --list-models --format json`, preferring live `_meta.kiro` effort data over `KNOWN_EFFORT`. */
+export function parseKiroModelList(
+  stdout: string,
+  liveMeta?: ReadonlyMap<string, LiveKiroModelMeta>,
+): { models: ModelOption[]; defaultModel?: string } {
   let parsed:
     | {
         models?: {
@@ -212,7 +272,18 @@ export function parseKiroModelList(stdout: string): { models: ModelOption[]; def
   for (const entry of parsed?.models ?? []) {
     if (typeof entry.model_id !== 'string' || !entry.model_id.trim()) continue
     const id = entry.model_id.trim()
+    const live = liveMeta?.get(id)
     const known = KNOWN_EFFORT[id]
+    const effortLevels =
+      live?.hasEffort === false
+        ? undefined
+        : live?.effortLevels && live.effortLevels.length > 0
+          ? live.effortLevels
+          : known?.levels
+    const defaultEffort =
+      effortLevels && effortLevels.length > 0
+        ? (live?.defaultEffort ?? known?.defaultLevel ?? effortLevels[0])
+        : undefined
     const contextWindow =
       typeof entry.context_window_tokens === 'number' && Number.isFinite(entry.context_window_tokens) && entry.context_window_tokens > 0
         ? entry.context_window_tokens
@@ -222,9 +293,10 @@ export function parseKiroModelList(stdout: string): { models: ModelOption[]; def
       name: entry.model_name?.trim() || id,
       ...(entry.description?.trim() ? { description: entry.description.trim() } : {}),
       ...(id === defaultModel ? { isDefault: true } : {}),
-      ...(known ? { effortLevels: known.levels, defaultEffort: known.defaultLevel } : {}),
+      ...(effortLevels && effortLevels.length > 0 ? { effortLevels } : {}),
+      ...(defaultEffort ? { defaultEffort } : {}),
       ...(contextWindow ? { contextWindow } : {}),
-      ...(known?.supportsVision ? { input: ['text', 'image'] as const } : {}),
+      ...(VISION_MODELS.has(id) ? { input: ['text', 'image'] as const } : {}),
     })
   }
   return { models, ...(defaultModel ? { defaultModel } : {}) }
@@ -305,12 +377,25 @@ export function createKiroProvider(options: KiroProviderOptions = {}): KiroProvi
     return { client }
   }
 
-  const probeAgents = async (): Promise<{ agents: AgentOption[]; defaultAgent?: string }> => {
+  const probeAcpMetadata = async (): Promise<{
+    agents: AgentOption[]
+    defaultAgent?: string
+    modelMeta: Map<string, LiveKiroModelMeta>
+  }> => {
     const { client } = await openAndInitialize({ cwd: process.cwd() })
     try {
-      const reply = await client.request('_kiro/config/template', {}, waits.probe)
-      if (reply.error) return { agents: [] }
-      return parseKiroAgents(reply.result)
+      const [templateReply, sessionReply] = await Promise.all([
+        client.request('_kiro/config/template', {}, waits.probe).catch(() => undefined),
+        client.request('session/new', { cwd: process.cwd(), mcpServers: [] }, waits.probe).catch(() => undefined),
+      ])
+      const agentInfo = templateReply && !templateReply.error ? parseKiroAgents(templateReply.result) : { agents: [] }
+      const modelMeta =
+        sessionReply && !sessionReply.error ? parseKiroModelMeta(sessionReply.result) : new Map<string, LiveKiroModelMeta>()
+      const sid = (sessionReply?.result as { sessionId?: string } | undefined)?.sessionId
+      if (typeof sid === 'string' && sid) {
+        await client.request('session/close', { sessionId: sid }, Math.min(3_000, waits.probe)).catch(() => undefined)
+      }
+      return { ...agentInfo, modelMeta }
     } finally {
       await client.close()
     }
@@ -467,14 +552,18 @@ export function createKiroProvider(options: KiroProviderOptions = {}): KiroProvi
       }
 
       // Signed-out `--list-models` triggers an interactive browser login, so only probe once `whoami` succeeds.
-      const emptyModels = (): { models: ModelOption[]; defaultModel?: string } => ({ models: [] })
-      const emptyAgents = (): { agents: AgentOption[]; defaultAgent?: string } => ({ agents: [] })
-      const [modelInfo, agentInfo] = await Promise.all([
-        runCliCollect(program, [...prefix, 'chat', '--list-models', '--format', 'json'], env, waits.probe)
-          .then((output) => (output.code === 0 ? parseKiroModelList(output.stdout) : emptyModels()))
-          .catch(emptyModels),
-        probeAgents().catch(emptyAgents),
+      const emptyMeta = (): {
+        agents: AgentOption[]
+        defaultAgent?: string
+        modelMeta: Map<string, LiveKiroModelMeta>
+      } => ({ agents: [], modelMeta: new Map<string, LiveKiroModelMeta>() })
+      const [listOutput, acpMeta] = await Promise.all([
+        runCliCollect(program, [...prefix, 'chat', '--list-models', '--format', 'json'], env, waits.probe).catch(
+          () => ({ code: 1, stdout: '', stderr: '' }),
+        ),
+        probeAcpMetadata().catch(emptyMeta),
       ])
+      const modelInfo = listOutput.code === 0 ? parseKiroModelList(listOutput.stdout, acpMeta.modelMeta) : { models: [] }
 
       return {
         provider: 'kiro',
@@ -484,8 +573,8 @@ export function createKiroProvider(options: KiroProviderOptions = {}): KiroProvi
         ...(auth.account ? { account: auth.account } : {}),
         ...(modelInfo.models.length > 0 ? { models: modelInfo.models } : {}),
         ...(modelInfo.defaultModel ? { defaultModel: modelInfo.defaultModel } : {}),
-        ...(agentInfo.agents.length > 0 ? { agents: agentInfo.agents } : {}),
-        ...(agentInfo.defaultAgent ? { defaultAgent: agentInfo.defaultAgent } : {}),
+        ...(acpMeta.agents.length > 0 ? { agents: acpMeta.agents } : {}),
+        ...(acpMeta.defaultAgent ? { defaultAgent: acpMeta.defaultAgent } : {}),
       }
     },
 

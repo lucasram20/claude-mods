@@ -27,8 +27,16 @@ const KIRO_SIGNED_IN = {
     {
       id: 'claude-opus-5.5',
       effortLevels: ['low', 'medium', 'high', 'xhigh', 'max'],
+      defaultEffort: 'medium',
+      contextWindow: 1_000_000,
+      input: ['text', 'image'],
+    },
+    {
+      id: 'claude-opus-4.6',
+      effortLevels: ['low', 'medium', 'high', 'max'],
       defaultEffort: 'high',
       contextWindow: 1_000_000,
+      input: ['text', 'image'],
     },
   ],
   agents: [{ id: 'default' }, { id: 'reviewer' }],
@@ -90,7 +98,8 @@ test('/kiro-login returns display-only model table with zero LLM tokens when sig
   expect(calls).toEqual(['kiro_status'])
   expect(res.isTextDisplayOnly).toBe(true)
   expect(res.text).toMatch(/claude-sonnet-5\.6/)
-  expect(res.text).toMatch(/low to max/)
+  expect(res.text).toMatch(/low, medium, high, xhigh, max/)
+  expect(res.text).toMatch(/low, medium, high, max/)
   expect(res.text).toMatch(/medium/)
   expect(res.text).toMatch(/1M/)
 })
@@ -113,7 +122,7 @@ test('/agy-login accepts direct code arg and displays Gemini Helium 1M/64K/visio
   expect(res.isTextDisplayOnly).toBe(true)
   expect(res.text).toMatch(/Signed in to Google Antigravity/)
   expect(res.text).toMatch(/gemini-helium/)
-  expect(res.text).toMatch(/low to xhigh/)
+  expect(res.text).toMatch(/low, medium, high, xhigh/)
   expect(res.text).toMatch(/\| 1M \| 64K \| yes \|/)
   expect(calls.map((c) => c.tool)).toEqual(['agy_login_submit', 'agy_status'])
   expect(calls[0]?.args.code).toBe('secret-code')

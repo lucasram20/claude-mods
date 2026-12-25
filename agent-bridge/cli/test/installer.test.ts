@@ -51,7 +51,7 @@ test('installs unified agent-bridge runtime (core/opencode/pi/claude) and safely
     'utf8',
   )
 
-  const res = await installAgentBridge('all', paths, { reloadOpenCode: false, version: '0.1.4' })
+  const res = await installAgentBridge('all', paths, { reloadOpenCode: false, version: '0.1.5' })
 
   // Runtime contains unified agent-bridge folders — never statusline, better-diff, legacy server/, or legacy commands/.
   assert.equal(existsSync(join(res.runtimeDir, 'core', 'bridge.ts')), true)
@@ -129,7 +129,7 @@ test('migrates legacy opencode.json plugin entry to auto-discovered plugins/agen
   assert.equal(before.opencodeConfig.installMode, 'legacy-config')
 
   // Installing/updating migrates to auto-discovered directory plugin and strips legacy opencode.json entry.
-  const migrated = await updateInstalledAgentBridge('0.1.4', paths, { reloadOpenCode: false })
+  const migrated = await updateInstalledAgentBridge('0.1.5', paths, { reloadOpenCode: false })
   assert.equal(migrated.status, 'updated')
   assert.deepEqual(migrated.targets, ['opencode'])
   assert.equal(existsSync(join(paths.opencodePluginDir, 'package.json')), true)
@@ -147,12 +147,12 @@ test('migrates legacy opencode.json plugin entry to auto-discovered plugins/agen
   assert.equal(after.opencodeConfig.installMode, 'directory')
 
   // Explicit helper call also keeps package.json valid.
-  installOpenCodeAutoPlugin(paths.opencodePluginDir, join(paths.runtimeDir, 'opencode'), paths.opencodeConfigPath, '0.1.4')
+  installOpenCodeAutoPlugin(paths.opencodePluginDir, join(paths.runtimeDir, 'opencode'), paths.opencodeConfigPath, '0.1.5')
   const manifest = JSON.parse(readFileSync(join(paths.opencodePluginDir, 'package.json'), 'utf8')) as {
     version: string
     exports: Record<string, string>
   }
-  assert.equal(manifest.version, '0.1.4')
+  assert.equal(manifest.version, '0.1.5')
   assert.equal(manifest.exports['.'], './index.ts')
   assert.equal(manifest.exports['./tui'], './tui.ts')
 })

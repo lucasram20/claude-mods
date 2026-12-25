@@ -66,8 +66,8 @@ function formatContext(tokens: number | undefined): string {
 
 function formatEffortRange(levels: string[] | undefined): string {
   if (!levels || levels.length === 0) return 'None listed'
-  if (levels.length <= 3) return levels.join(', ')
-  return `${levels[0]} to ${levels[levels.length - 1]}`
+  // Print every supported tier so gaps (e.g. Claude 4.6 lacking xhigh) are never hidden behind a range.
+  return levels.join(', ')
 }
 
 function formatModelTable(models: ModelOption[] | undefined): string {
