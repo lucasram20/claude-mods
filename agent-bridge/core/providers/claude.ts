@@ -289,6 +289,7 @@ export function parseClaudeInitializeModels(raw: unknown): { models: ModelOption
       ...(isDefault ? { isDefault: true } : {}),
       ...(effortLevels.length > 0 ? { effortLevels, defaultEffort: effortLevels.includes('high') ? 'high' : effortLevels[0] } : {}),
       ...(contextWindow ? { contextWindow } : {}),
+      input: ['text', 'image'] as const,
     })
   }
 
@@ -1001,9 +1002,19 @@ export function createClaudeProvider(options: ClaudeProviderOptions = {}): Claud
           reject,
         }
 
+        const userContent =
+          request.images && request.images.length > 0
+            ? [
+                ...request.images.map((image) => ({
+                  type: 'image',
+                  source: { type: 'base64', media_type: image.mimeType, data: image.data },
+                })),
+                { type: 'text', text: request.prompt },
+              ]
+            : request.prompt
         writeLine(session!, {
           type: 'user',
-          message: { role: 'user', content: request.prompt },
+          message: { role: 'user', content: userContent },
         })
       })
     } catch (error) {

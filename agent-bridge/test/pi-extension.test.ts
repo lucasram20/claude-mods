@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { createPiExtension, PI_AGY_PROVIDER, PI_CLAUDE_PROVIDER, PI_KIRO_PROVIDER } from '../pi/index.ts'
+import { extractLatestPiUserInput } from '../pi/stream.ts'
 import {
   buildPiToolBlockPayload,
   PI_TOOL_BLOCK_CUSTOM_TYPE,
@@ -183,6 +184,7 @@ test('Pi /agy-login, /kiro-login and /claude-login populate /model catalogs and 
   assert.equal(kiroSonnet56?.reasoning, true)
   assert.equal(kiroSonnet56?.thinkingLevelMap?.max, 'max')
   assert.equal(kiroSonnet56?.contextWindow, 1_000_000)
+  assert.deepEqual(kiroSonnet56?.input, ['text', 'image'])
   const kiroHaiku = kiroProvider.models?.find((m) => m.id === 'claude-haiku-5.5')
   assert.equal(kiroHaiku?.reasoning, true)
   assert.equal(kiroHaiku?.thinkingLevelMap?.max, 'max')
@@ -374,4 +376,20 @@ test('Pi custom tool-block renderer formats shell cards, explored read groups, g
   for (const line of lines) {
     assert.ok(line.length <= 80, `Line exceeded width 80: ${line.length} ("${line}")`)
   }
+})
+
+test('extracts base64 image attachments for Pi vision-capable models', () => {
+  const parsed = extractLatestPiUserInput({
+    messages: [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'Inspect this image' },
+          { type: 'image', data: 'data:image/png;base64,aGVsbG8=', mimeType: 'image/png' },
+        ],
+      },
+    ],
+  })
+  assert.equal(parsed.text, 'Inspect this image')
+  assert.deepEqual(parsed.images, [{ data: 'aGVsbG8=', mimeType: 'image/png' }])
 })

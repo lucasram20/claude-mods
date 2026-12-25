@@ -12,7 +12,16 @@ import {
   normalizePlanTodos,
   type AcpToolSnapshot,
 } from '../core/tool-normalize.ts'
-import type { PermissionDecision, PermissionMode, PermissionPrompt, ProviderId, TurnEvent, TurnResult, TurnUsage } from '../core/types.ts'
+import type {
+  PermissionDecision,
+  PermissionMode,
+  PermissionPrompt,
+  PromptImage,
+  ProviderId,
+  TurnEvent,
+  TurnResult,
+  TurnUsage,
+} from '../core/types.ts'
 
 export const HEADER_SESSION_ID = 'x-agent-bridge-session-id'
 export const HEADER_REQUEST_KIND = 'x-agent-bridge-kind'
@@ -22,6 +31,7 @@ export interface AcpLanguageModelRunner {
     provider: ProviderId
     modelId: string
     prompt: string
+    images?: readonly PromptImage[]
     effort?: string
     openCodeSessionId?: string
     kind: string
@@ -74,14 +84,44 @@ function toOpenCodeUsage(usage: TurnUsage | undefined): LanguageModelV3Usage {
   }
 }
 
+function normalizeImageData(data: unknown, mediaType: string, filename?: string): PromptImage | undefined {
+  if (!mediaType.startsWith('image/')) return undefined
+  if (data instanceof Uint8Array) {
+    return {
+      data: Buffer.from(data).toString('base64'),
+      mimeType: mediaType,
+      ...(filename ? { filename } : {}),
+    }
+  }
+  if (typeof data === 'string' && data.trim()) {
+    const trimmed = data.trim()
+    const match = /^data:([^;,]+);base64,([\s\S]+)$/.exec(trimmed)
+    if (match?.[2]) {
+      return {
+        data: match[2].trim(),
+        mimeType: match[1] || mediaType,
+        ...(filename ? { filename } : {}),
+      }
+    }
+    if (!/^https?:\/\//i.test(trimmed)) {
+      return { data: trimmed, mimeType: mediaType, ...(filename ? { filename } : {}) }
+    }
+  }
+  return undefined
+}
+
 /**
- * Extracts the prompt text for an ACP turn from AI SDK V3 messages.
+ * Extracts prompt text and image attachments from AI SDK V3 messages.
  * For multi-turn primary conversations on an existing warm ACP session, sends the latest
  * user message; for cold/utility prompts (such as title generation), includes system context too.
  */
-export function extractPromptText(prompt: LanguageModelV3Prompt, includeSystem: boolean): string {
+export function extractPromptContent(
+  prompt: LanguageModelV3Prompt,
+  includeSystem: boolean,
+): { text: string; images: PromptImage[] } {
   const systemParts: string[] = []
   let lastUser = ''
+  let lastImages: PromptImage[] = []
 
   for (const message of prompt) {
     if (message.role === 'system') {
@@ -92,22 +132,36 @@ export function extractPromptText(prompt: LanguageModelV3Prompt, includeSystem: 
     }
     if (message.role === 'user') {
       const pieces: string[] = []
+      const images: PromptImage[] = []
       for (const part of message.content) {
         if (part.type === 'text' && part.text) {
           pieces.push(part.text)
         } else if (part.type === 'file') {
-          pieces.push(`[Attached file${part.filename ? `: ${part.filename}` : ''} (${part.mediaType})]`)
+          const img = normalizeImageData(part.data, part.mediaType, part.filename)
+          if (img) {
+            images.push(img)
+          } else {
+            pieces.push(`[Attached file${part.filename ? `: ${part.filename}` : ''} (${part.mediaType})]`)
+          }
         }
       }
       const joined = pieces.join('\n').trim()
-      if (joined) lastUser = joined
+      if (joined || images.length > 0) {
+        lastUser = joined
+        lastImages = images
+      }
     }
   }
 
-  if (includeSystem && systemParts.length > 0 && lastUser) {
-    return `${systemParts.join('\n\n')}\n\n${lastUser}`
-  }
-  return lastUser || systemParts.join('\n\n')
+  const text =
+    includeSystem && systemParts.length > 0 && lastUser
+      ? `${systemParts.join('\n\n')}\n\n${lastUser}`
+      : lastUser || systemParts.join('\n\n') || (lastImages.length > 0 ? 'Analyze the attached image(s).' : '')
+  return { text, images: lastImages }
+}
+
+export function extractPromptText(prompt: LanguageModelV3Prompt, includeSystem: boolean): string {
+  return extractPromptContent(prompt, includeSystem).text
 }
 
 function readEffortOption(
@@ -143,7 +197,7 @@ export function createAcpLanguageModel(config: AcpLanguageModelOptions): Languag
       const openCodeSessionId = headers[HEADER_SESSION_ID]
       const kind = headers[HEADER_REQUEST_KIND] ?? 'primary'
       const effort = readEffortOption(options.providerOptions, config.providerId)
-      const promptText = extractPromptText(options.prompt, kind !== 'primary')
+      const { text: promptText, images } = extractPromptContent(options.prompt, kind !== 'primary')
 
       let cancelled = false
       let task: Promise<void> | undefined
@@ -288,6 +342,7 @@ export function createAcpLanguageModel(config: AcpLanguageModelOptions): Languag
               provider: config.provider,
               modelId: config.modelId,
               prompt: promptText,
+              ...(images.length > 0 ? { images } : {}),
               ...(effort ? { effort } : {}),
               ...(openCodeSessionId ? { openCodeSessionId } : {}),
               kind,

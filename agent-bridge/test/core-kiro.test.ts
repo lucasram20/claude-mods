@@ -71,6 +71,7 @@ test('does not call --list-models while signed out, then discovers models and ag
   assert.deepEqual(sonnet56?.effortLevels, ['low', 'medium', 'high', 'xhigh', 'max'])
   assert.equal(sonnet56?.defaultEffort, 'medium')
   assert.equal(sonnet56?.contextWindow, 1_000_000)
+  assert.deepEqual(sonnet56?.input, ['text', 'image'])
   const haiku = after.models?.find((m) => m.id === 'claude-haiku-5.5')
   assert.deepEqual(haiku?.effortLevels, ['low', 'medium', 'high', 'xhigh', 'max'])
   assert.equal(haiku?.contextWindow, 500_000)
@@ -129,14 +130,19 @@ test('launches Kiro ACP v3 matching T3 Code and applies agent -> model -> effort
     'autopilot=off',
   ])
 
-  // Switching to full-access updates autopilot to "on" on the warm session.
+  // Switching to full-access updates autopilot to "on" on the warm session and forwards ACP image blocks.
   const second = await provider.runTurn({
     prompt: 'Apply fix',
+    images: [{ data: 'aGVsbG8=', mimeType: 'image/png' }],
     cwd: workspaceDir,
     sessionId: result.sessionId,
     permissionMode: 'full-access',
   })
   assert.match(second.text, /autopilot=on/)
+  const promptBlocks = readLog()
+    .filter((e) => e.event === 'prompt')
+    .at(-1)?.blocks as { type: string; data?: string; mimeType?: string }[] | undefined
+  assert.deepEqual(promptBlocks?.[1], { type: 'image', data: 'aGVsbG8=', mimeType: 'image/png' })
 })
 
 test('never auto-grants Kiro persistent allow_always and surfaces turn_approval file reviews', async (context) => {

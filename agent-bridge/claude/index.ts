@@ -2,7 +2,13 @@ import { createInterface } from 'node:readline'
 import type { Readable, Writable } from 'node:stream'
 import { BRIDGE_VERSION, type AgentBridge } from '../core/bridge.ts'
 import type { KiroLoginFlow } from '../core/providers/kiro.ts'
-import { isPermissionMode, PERMISSION_MODES, type PermissionMode, type PermissionPrompt } from '../core/types.ts'
+import {
+  isPermissionMode,
+  PERMISSION_MODES,
+  type PermissionMode,
+  type PermissionPrompt,
+  type PromptImage,
+} from '../core/types.ts'
 
 export const SERVER = { name: 'agent-bridge', version: BRIDGE_VERSION } as const
 
@@ -20,6 +26,18 @@ interface Tool {
 
 const RUN_PROPERTIES = {
   prompt: { type: 'string', description: 'Task prompt to send to the agent' },
+  images: {
+    type: 'array',
+    description: 'Optional base64 image attachments forwarded as ACP image content blocks',
+    items: {
+      type: 'object',
+      properties: {
+        data: { type: 'string', description: 'Base64-encoded image bytes (without data: prefix)' },
+        mimeType: { type: 'string', description: 'Image MIME type (e.g. image/png, image/jpeg)' },
+      },
+      required: ['data', 'mimeType'],
+    },
+  },
   cwd: { type: 'string', description: 'Working directory (defaults to current directory)' },
   model: { type: 'string', description: 'Model ID from status/models list' },
   effort: { type: 'string', description: 'Reasoning effort level supported by the selected model' },
@@ -175,11 +193,23 @@ export function serve(input: Readable, output: Writable, bridge: AgentBridge): v
     const agent = provider === 'kiro' ? asString(args.agent) : undefined
     const sessionId = asString(args.sessionId)
     const permissionMode = readPermissionMode(args.permissionMode)
+    const images: PromptImage[] = Array.isArray(args.images)
+      ? args.images
+          .map((item) => {
+            if (!item || typeof item !== 'object') return undefined
+            const rec = item as { data?: unknown; mimeType?: unknown }
+            const data = typeof rec.data === 'string' ? rec.data.trim() : ''
+            const mimeType = typeof rec.mimeType === 'string' ? rec.mimeType.trim() : ''
+            return data && mimeType.startsWith('image/') ? { data, mimeType } : undefined
+          })
+          .filter((entry): entry is PromptImage => Boolean(entry))
+      : []
     const deniedPrompts: { title: string; kind: string; detail?: string }[] = []
 
     const target = provider === 'antigravity' ? bridge.antigravity : bridge.kiro
     const result = await target.runTurn({
       prompt,
+      ...(images.length > 0 ? { images } : {}),
       cwd,
       ...(model ? { model } : {}),
       ...(effort ? { effort } : {}),

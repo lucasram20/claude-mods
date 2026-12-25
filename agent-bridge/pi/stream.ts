@@ -1,4 +1,4 @@
-import type { TurnUsage } from '../core/types.ts'
+import type { PromptImage, TurnUsage } from '../core/types.ts'
 import type {
   PiAssistantMessage,
   PiAssistantMessageEvent,
@@ -206,25 +206,47 @@ export class PiEventWriter {
   }
 }
 
-/** Extracts the latest user message text from Pi's transcript context. */
-export function extractLatestPiUserPrompt(context: PiTranscriptContext): string {
+/** Extracts the latest user message text and image attachments from Pi's transcript context. */
+export function extractLatestPiUserInput(context: PiTranscriptContext): { text: string; images: PromptImage[] } {
   for (let i = context.messages.length - 1; i >= 0; i -= 1) {
     const msg = context.messages[i]
     if (!msg || msg.role !== 'user') continue
-    if (typeof msg.content === 'string' && msg.content.trim()) return msg.content.trim()
+    if (typeof msg.content === 'string' && msg.content.trim()) return { text: msg.content.trim(), images: [] }
     if (Array.isArray(msg.content)) {
       const parts: string[] = []
+      const images: PromptImage[] = []
       for (const entry of msg.content) {
         if (typeof entry === 'string') {
           parts.push(entry)
         } else if (entry && typeof entry === 'object') {
-          const record = entry as { type?: string; text?: string }
-          if (record.type === 'text' && typeof record.text === 'string') parts.push(record.text)
+          const record = entry as { type?: string; text?: string; data?: string; mimeType?: string }
+          if (record.type === 'text' && typeof record.text === 'string') {
+            parts.push(record.text)
+          } else if (
+            record.type === 'image' &&
+            typeof record.data === 'string' &&
+            record.data.trim() &&
+            typeof record.mimeType === 'string' &&
+            record.mimeType.startsWith('image/')
+          ) {
+            const match = /^data:([^;,]+);base64,([\s\S]+)$/.exec(record.data.trim())
+            images.push({
+              data: match?.[2] ? match[2].trim() : record.data.trim(),
+              mimeType: match?.[1] || record.mimeType,
+            })
+          }
         }
       }
       const joined = parts.join('\n').trim()
-      if (joined) return joined
+      if (joined || images.length > 0) {
+        return { text: joined || 'Analyze the attached image(s).', images }
+      }
     }
   }
-  return ''
+  return { text: '', images: [] }
+}
+
+/** Extracts the latest user message text from Pi's transcript context. */
+export function extractLatestPiUserPrompt(context: PiTranscriptContext): string {
+  return extractLatestPiUserInput(context).text
 }

@@ -660,11 +660,16 @@ export function createSessionPool(options: SessionPoolOptions) {
 
     try {
       await options.hooks.configureSession(session, { ...request, permissionMode })
+      const promptBlocks: Record<string, unknown>[] = [{ type: 'text', text: request.prompt }]
+      for (const image of request.images ?? []) {
+        if (!image.data || !image.mimeType) continue
+        promptBlocks.push({ type: 'image', data: image.data, mimeType: image.mimeType })
+      }
       const reply = await session.client.request(
         'session/prompt',
         {
           sessionId: session.nativeSessionId,
-          prompt: [{ type: 'text', text: request.prompt }],
+          prompt: promptBlocks,
         },
         options.promptTimeoutMs,
       )

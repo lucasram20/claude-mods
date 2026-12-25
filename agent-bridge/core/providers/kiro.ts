@@ -40,14 +40,16 @@ const KIMI_K3_EFFORT = ['low', 'high', 'max'] as const
  * Known reasoning effort levels per Kiro model ID (verified against `kiro-cli` 3.10.1 ACP v3
  * `session/set_config_option` responses, since `--list-models` does not advertise effort tiers).
  */
-const KNOWN_EFFORT: Readonly<Record<string, { levels: readonly string[]; defaultLevel: string }>> = {
+const KNOWN_EFFORT: Readonly<
+  Record<string, { levels: readonly string[]; defaultLevel: string; supportsVision?: boolean }>
+> = {
   'claude-fable-5.1': { levels: CLAUDE_EFFORT, defaultLevel: 'high' },
   'claude-opus-5.5': { levels: CLAUDE_EFFORT, defaultLevel: 'high' },
   'claude-opus-5': { levels: CLAUDE_EFFORT, defaultLevel: 'high' },
   'claude-opus-4.8': { levels: CLAUDE_EFFORT, defaultLevel: 'high' },
   'claude-opus-4.7': { levels: CLAUDE_EFFORT, defaultLevel: 'high' },
   'claude-opus-4.6': { levels: CLAUDE_46_EFFORT, defaultLevel: 'high' },
-  'claude-sonnet-5.6': { levels: CLAUDE_EFFORT, defaultLevel: 'medium' },
+  'claude-sonnet-5.6': { levels: CLAUDE_EFFORT, defaultLevel: 'medium', supportsVision: true },
   'claude-sonnet-5.5': { levels: CLAUDE_EFFORT, defaultLevel: 'high' },
   'claude-sonnet-5': { levels: CLAUDE_EFFORT, defaultLevel: 'high' },
   'claude-sonnet-4.6': { levels: CLAUDE_46_EFFORT, defaultLevel: 'high' },
@@ -222,6 +224,7 @@ export function parseKiroModelList(stdout: string): { models: ModelOption[]; def
       ...(id === defaultModel ? { isDefault: true } : {}),
       ...(known ? { effortLevels: known.levels, defaultEffort: known.defaultLevel } : {}),
       ...(contextWindow ? { contextWindow } : {}),
+      ...(known?.supportsVision ? { input: ['text', 'image'] as const } : {}),
     })
   }
   return { models, ...(defaultModel ? { defaultModel } : {}) }

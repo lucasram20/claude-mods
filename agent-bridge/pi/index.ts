@@ -21,7 +21,7 @@ import {
   runPiKiroLogin,
   runPiKiroLogout,
 } from './bridge-ui.ts'
-import { extractLatestPiUserPrompt, PiEventWriter } from './stream.ts'
+import { extractLatestPiUserInput, PiEventWriter } from './stream.ts'
 import {
   buildPiToolBlockPayload,
   formatPiLiveActivityWidget,
@@ -201,8 +201,8 @@ export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {
       options?: PiSimpleStreamOptions,
     ) => {
       const writer = new PiEventWriter(model)
-      const promptText = extractLatestPiUserPrompt(context)
-      if (!promptText) {
+      const { text: promptText, images } = extractLatestPiUserInput(context)
+      if (!promptText && images.length === 0) {
         writer.fail(new Error('No user prompt provided.'))
         return writer.stream
       }
@@ -230,6 +230,7 @@ export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {
       void target
         .runTurn({
           prompt: promptText,
+          ...(images.length > 0 ? { images } : {}),
           cwd: turnCwd,
           model: model.id,
           ...(effort ? { effort } : {}),

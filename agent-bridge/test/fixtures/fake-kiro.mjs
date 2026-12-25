@@ -328,6 +328,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       break
     }
     case 'session/prompt':
+      log({ event: 'prompt', blocks: message.params?.prompt })
       void handlePrompt(message)
       break
     case 'session/close':

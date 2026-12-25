@@ -117,6 +117,7 @@ test('probes status, signs in, lists deduplicated models/efforts/agents, and log
   )
   const sonnet = after.models?.find((m) => m.id === 'sonnet')
   assert.deepEqual(sonnet?.effortLevels, ['low', 'medium', 'high', 'xhigh', 'max'])
+  assert.deepEqual(sonnet?.input, ['text', 'image'])
   assert.deepEqual(
     after.agents?.map((a) => a.id),
     ['Explore'],

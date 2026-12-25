@@ -108,8 +108,15 @@ export type TurnEvent =
   | { type: 'usage'; usage: TurnUsage }
   | { type: 'status'; message: string }
 
+export interface PromptImage {
+  data: string
+  mimeType: string
+  filename?: string
+}
+
 export interface TurnRequest {
   prompt: string
+  images?: readonly PromptImage[]
   cwd: string
   sessionId?: string
   model?: string

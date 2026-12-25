@@ -207,7 +207,7 @@ export function createOpenCodePlugin(pluginOptions: OpenCodeBridgePluginOptions 
       })
 
       const runner: AcpLanguageModelRunner = {
-        async run({ provider, modelId, prompt, effort, openCodeSessionId, kind, signal, onEvent }) {
+        async run({ provider, modelId, prompt, images, effort, openCodeSessionId, kind, signal, onEvent }) {
           const target = providerTarget(provider)
           const isPrimary = kind === 'primary' && Boolean(openCodeSessionId)
           const key = isPrimary && openCodeSessionId ? bindingKey(openCodeSessionId, provider) : undefined
@@ -218,6 +218,7 @@ export function createOpenCodePlugin(pluginOptions: OpenCodeBridgePluginOptions 
           try {
             const result = await target.runTurn({
               prompt,
+              ...(images && images.length > 0 ? { images } : {}),
               cwd: defaultCwd(),
               model: modelId,
               ...(effort ? { effort } : {}),

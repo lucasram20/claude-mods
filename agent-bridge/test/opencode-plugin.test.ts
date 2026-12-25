@@ -15,7 +15,7 @@ import {
   KIRO_PROVIDER_ID,
   KIRO_SDK_PACKAGE,
 } from '../opencode/index.ts'
-import { HEADER_REQUEST_KIND, HEADER_SESSION_ID } from '../opencode/language-model.ts'
+import { extractPromptContent, HEADER_REQUEST_KIND, HEADER_SESSION_ID } from '../opencode/language-model.ts'
 import { createOpenCodeTuiPlugin } from '../opencode/tui.ts'
 import { normalizeAcpToolCall, normalizePlanTodos } from '../core/tool-normalize.ts'
 
@@ -198,7 +198,14 @@ test('OpenCode registers agy-acp, kiro-acp and claude-acp as first-class model p
   assert.equal(agyHelium?.limit?.output, 65_536)
   assert.deepEqual(agyHelium?.capabilities?.input, ['text', 'image'])
   const kiroEntry = getProviders().find((p) => p.info.id === KIRO_PROVIDER_ID) as
-    | { models: { id: string; variants?: { id: string }[]; limit?: { context: number } }[] }
+    | {
+        models: {
+          id: string
+          variants?: { id: string }[]
+          limit?: { context: number }
+          capabilities?: { input: string[] }
+        }[]
+      }
     | undefined
   const kiroSonnet56 = kiroEntry?.models.find((m) => m.id === 'claude-sonnet-5.6')
   assert.deepEqual(
@@ -206,6 +213,7 @@ test('OpenCode registers agy-acp, kiro-acp and claude-acp as first-class model p
     ['low', 'medium', 'high', 'xhigh', 'max'],
   )
   assert.equal(kiroSonnet56?.limit?.context, 1_000_000)
+  assert.deepEqual(kiroSonnet56?.capabilities?.input, ['text', 'image'])
   const kiroHaiku = kiroEntry?.models.find((m) => m.id === 'claude-haiku-5.5')
   assert.deepEqual(
     kiroHaiku?.variants?.map((v) => v.id),
@@ -512,4 +520,24 @@ test('normalizes real Antigravity and Kiro ACP tool calls into native OpenCode t
       { content: 'Run tests', status: 'pending' },
     ],
   )
+})
+
+test('extracts base64 image attachments for OpenCode vision-capable models', () => {
+  const bytes = new Uint8Array([137, 80, 78, 71])
+  const parsed = extractPromptContent(
+    [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'What is in this screenshot?' },
+          { type: 'file', data: bytes, mediaType: 'image/png', filename: 'shot.png' },
+        ],
+      },
+    ],
+    false,
+  )
+  assert.equal(parsed.text, 'What is in this screenshot?')
+  assert.deepEqual(parsed.images, [
+    { data: Buffer.from(bytes).toString('base64'), mimeType: 'image/png', filename: 'shot.png' },
+  ])
 })
