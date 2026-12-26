@@ -11,12 +11,16 @@ import {
   AGY_SDK_PACKAGE,
   CLAUDE_PROVIDER_ID,
   CLAUDE_SDK_PACKAGE,
+  CODEX_PROVIDER_ID,
+  CODEX_SDK_PACKAGE,
   createOpenCodePlugin,
   KIRO_PROVIDER_ID,
   KIRO_SDK_PACKAGE,
 } from '../opencode/index.ts'
+import { mapOpenCodePermissionAction } from '../opencode/bridge-ui.ts'
 import {
   extractPromptContent,
+  HEADER_AGENT_ID,
   HEADER_REQUEST_KIND,
   HEADER_SESSION_ID,
   mapAcpFinishReason,
@@ -27,6 +31,7 @@ import { normalizeAcpToolCall, normalizePlanTodos } from '../core/tool-normalize
 const FAKE_AGY = [process.execPath, join(import.meta.dirname, 'fixtures', 'fake-agy.mjs')] as const
 const FAKE_KIRO = [process.execPath, join(import.meta.dirname, 'fixtures', 'fake-kiro.mjs')] as const
 const FAKE_CLAUDE = [process.execPath, join(import.meta.dirname, 'fixtures', 'fake-claude.mjs')] as const
+const FAKE_CODEX = [process.execPath, join(import.meta.dirname, 'fixtures', 'fake-codex.mjs')] as const
 
 async function collectStream(stream: ReadableStream<LanguageModelV3StreamPart>): Promise<LanguageModelV3StreamPart[]> {
   const parts: LanguageModelV3StreamPart[] = []
@@ -44,9 +49,11 @@ async function setupOpenCode(context: TestContext) {
   const profileDir = join(root, 'agy-profile')
   const kiroStateDir = join(root, 'kiro-state')
   const claudeStateDir = join(root, 'claude-state')
+  const codexStateDir = join(root, 'codex-state')
   const workspaceDir = join(root, 'workspace')
   mkdirSync(kiroStateDir, { recursive: true })
   mkdirSync(claudeStateDir, { recursive: true })
+  mkdirSync(codexStateDir, { recursive: true })
   mkdirSync(workspaceDir, { recursive: true })
 
   const storageMap = new Map<string, unknown>()
@@ -55,6 +62,7 @@ async function setupOpenCode(context: TestContext) {
   const sdkHooks: ((event: { package: string; sdk?: { languageModel: (id: string) => LanguageModelV3 } }) => void)[] = []
   let rpcHandlers: Record<string, (input: unknown, ctx: unknown) => Promise<unknown>> = {}
   const assertedPermissions: Record<string, unknown>[] = []
+  const formCreateCalls: unknown[] = []
 
   const runProviderTransform = () => {
     providers = []
@@ -90,7 +98,10 @@ async function setupOpenCode(context: TestContext) {
     session: {
       hook: async () => ({ dispose: async () => undefined }),
       form: {
-        create: async () => ({ id: 'form-1' }),
+        create: async (input: unknown) => {
+          formCreateCalls.push(input)
+          return { id: 'form-1' }
+        },
         get: async () => ({ state: { status: 'answered', answer: { choice: 'opt_json' } } }),
         cancel: async () => undefined,
       },
@@ -126,6 +137,11 @@ async function setupOpenCode(context: TestContext) {
       env: { ...process.env, FAKE_CLAUDE_STATE_DIR: claudeStateDir },
       waits: { probe: 5_000, reply: 5_000, loginStart: 5_000, loginFinish: 5_000, prompt: 10_000 },
     },
+    codex: {
+      command: FAKE_CODEX,
+      env: { ...process.env, FAKE_CODEX_STATE_DIR: codexStateDir },
+      waits: { probe: 5_000, reply: 5_000, loginStart: 5_000, loginFinish: 5_000, prompt: 10_000 },
+    },
     openBrowser: async () => undefined,
   })
 
@@ -147,11 +163,12 @@ async function setupOpenCode(context: TestContext) {
     getRpc: () => rpcHandlers,
     getLanguageModel,
     assertedPermissions,
+    formCreateCalls,
   }
 }
 
-test('OpenCode registers agy-acp, kiro-acp and claude-acp as first-class model providers and streams turns natively', async (context) => {
-  const { getProviders, getRpc, getLanguageModel, assertedPermissions } = await setupOpenCode(context)
+test('OpenCode registers agy-acp, kiro-acp, claude-acp and codex-acp as first-class providers and delegates permissions natively', async (context) => {
+  const { getProviders, getRpc, getLanguageModel, assertedPermissions, formCreateCalls } = await setupOpenCode(context)
   const rpc = getRpc()
 
   // Sign in to isolated Antigravity profile via RPC (triggers provider reload).
@@ -178,11 +195,19 @@ test('OpenCode registers agy-acp, kiro-acp and claude-acp as first-class model p
   assert.equal(claudeDone.ok, true)
   assert.equal(claudeDone.modelsCount, 4)
 
+  // Sign in to Codex via RPC (triggers provider reload).
+  const codexStart = (await rpc.codexLoginStart!({}, {})) as { ok: boolean; url?: string }
+  assert.equal(codexStart.ok, true)
+  assert.match(codexStart.url ?? '', /auth\.openai\.com/)
+  const codexDone = (await rpc.codexLoginWait!({}, {})) as { ok: boolean; modelsCount: number }
+  assert.equal(codexDone.ok, true)
+  assert.equal(codexDone.modelsCount, 3)
+
   assert.deepEqual(
     getProviders()
       .map((p) => p.info.id)
       .sort(),
-    [AGY_PROVIDER_ID, CLAUDE_PROVIDER_ID, KIRO_PROVIDER_ID],
+    [AGY_PROVIDER_ID, CLAUDE_PROVIDER_ID, CODEX_PROVIDER_ID, KIRO_PROVIDER_ID],
   )
   const agyEntry = getProviders().find((p) => p.info.id === AGY_PROVIDER_ID) as
     | {
@@ -248,6 +273,7 @@ test('OpenCode registers agy-acp, kiro-acp and claude-acp as first-class model p
   )
   const agyFinish = agyParts.find((p): p is Extract<LanguageModelV3StreamPart, { type: 'finish' }> => p.type === 'finish')
   assert.equal(assertedPermissions.length, 1)
+  assert.equal(assertedPermissions[0]?.action, 'bash')
   assert.match(agyText, /agy\[gemini-4-carbon\/xhigh\/allow_once\]: __ASK_EXEC__/)
   assert.equal(agyReasoning, 'Thinking on gemini-4-carbon')
   assert.equal(agyToolCalls.length, 1)
@@ -259,12 +285,25 @@ test('OpenCode registers agy-acp, kiro-acp and claude-acp as first-class model p
   assert.equal(agyFinish?.usage.inputTokens.total, 120)
   assert.equal(agyFinish?.usage.outputTokens.reasoning, 15)
 
-  // Stream a primary Kiro ACP v3 turn with selected agent & effort.
+  // OpenCode Plan agent automatically drops Antigravity to read-only (denies edits without prompting).
+  const planRes = await agyModel.doStream({
+    prompt: [{ role: 'user', content: [{ type: 'text', text: '__ASK_EDIT__' }] }],
+    headers: { [HEADER_SESSION_ID]: 'oc-thread-plan', [HEADER_REQUEST_KIND]: 'primary', [HEADER_AGENT_ID]: 'plan' },
+  })
+  const planText = (await collectStream(planRes.stream))
+    .filter((p): p is Extract<LanguageModelV3StreamPart, { type: 'text-delta' }> => p.type === 'text-delta')
+    .map((p) => p.delta)
+    .join('')
+  assert.match(planText, /reject_once/)
+  assert.equal(assertedPermissions.length, 1)
+
+  // Stream a primary Kiro ACP v3 turn with selected agent & effort; default host mode sets autopilot=on,
+  // and even if Kiro emits turn_approval, OpenCode routes it through native ctx.permission.assert (NOT form.create!).
   await rpc.setKiroAgent!({ agent: 'reviewer' }, {})
   const kiroModel = getLanguageModel(KIRO_SDK_PACKAGE, 'claude-sonnet-5.5')
   const kiroRes = await kiroModel.doStream({
-    prompt: [{ role: 'user', content: [{ type: 'text', text: 'Check diff' }] }],
-    headers: { [HEADER_SESSION_ID]: 'oc-thread-1', [HEADER_REQUEST_KIND]: 'primary' },
+    prompt: [{ role: 'user', content: [{ type: 'text', text: '__TURN_REVIEW__' }] }],
+    headers: { [HEADER_SESSION_ID]: 'oc-thread-1', [HEADER_REQUEST_KIND]: 'primary', [HEADER_AGENT_ID]: 'build' },
     providerOptions: { [KIRO_PROVIDER_ID]: { effort: 'max' } },
   })
   const kiroParts = await collectStream(kiroRes.stream)
@@ -279,9 +318,26 @@ test('OpenCode registers agy-acp, kiro-acp and claude-acp as first-class model p
   const kiroToolResults = kiroParts.filter(
     (p): p is Extract<LanguageModelV3StreamPart, { type: 'tool-result' }> => p.type === 'tool-result',
   )
-  assert.match(kiroText, /agent=reviewer,model=claude-sonnet-5\.5,effort=max,autopilot=off/)
+  assert.match(kiroText, /agent=reviewer,model=claude-sonnet-5\.5,effort=max,autopilot=on,perm=accept_changes/)
   assert.equal(kiroReasoning, 'Kiro thinking on claude-sonnet-5.5 (max)')
   assert.deepEqual(kiroToolResults[0]?.result, { type: 'text', value: 'Scanned 3 files' })
+  assert.equal(formCreateCalls.length, 0, 'Kiro turn_approval must NEVER hang on invisible session.form.create')
+  assert.equal(assertedPermissions.length, 2)
+  assert.equal(assertedPermissions[1]?.action, 'edit')
+
+  // Stream a primary Codex turn via codex-acp.
+  const codexModel = getLanguageModel(CODEX_SDK_PACKAGE, 'gpt-6-luna')
+  const codexRes = await codexModel.doStream({
+    prompt: [{ role: 'user', content: [{ type: 'text', text: 'Check codex' }] }],
+    headers: { [HEADER_SESSION_ID]: 'oc-thread-1', [HEADER_REQUEST_KIND]: 'primary', [HEADER_AGENT_ID]: 'build' },
+    providerOptions: { [CODEX_PROVIDER_ID]: { effort: 'ultra' } },
+  })
+  const codexParts = await collectStream(codexRes.stream)
+  const codexText = codexParts
+    .filter((p): p is Extract<LanguageModelV3StreamPart, { type: 'text-delta' }> => p.type === 'text-delta')
+    .map((p) => p.delta)
+    .join('')
+  assert.match(codexText, /model=gpt-6-luna,effort=ultra,policy=on-request/)
 
   // Stream a primary Claude Code turn with thinking, tool result, TodoWrite, and token usage.
   const claudeModel = getLanguageModel(CLAUDE_SDK_PACKAGE, 'sonnet')
@@ -316,24 +372,71 @@ test('OpenCode registers agy-acp, kiro-acp and claude-acp as first-class model p
   )
   assert.equal(claudeFinish?.usage.inputTokens.total, 150)
 
-  // Disconnecting all three accounts removes them from OpenCode's registered providers.
+  // Disconnecting all four accounts removes them from OpenCode's registered providers.
   const agyOut = (await rpc.agyLogout!({}, {})) as { ok: boolean }
   assert.equal(agyOut.ok, true)
   assert.deepEqual(
     getProviders()
       .map((p) => p.info.id)
       .sort(),
-    [CLAUDE_PROVIDER_ID, KIRO_PROVIDER_ID],
+    [CLAUDE_PROVIDER_ID, CODEX_PROVIDER_ID, KIRO_PROVIDER_ID],
   )
   const kiroOut = (await rpc.kiroLogout!({}, {})) as { ok: boolean }
   assert.equal(kiroOut.ok, true)
   assert.deepEqual(
-    getProviders().map((p) => p.info.id),
-    [CLAUDE_PROVIDER_ID],
+    getProviders()
+      .map((p) => p.info.id)
+      .sort(),
+    [CLAUDE_PROVIDER_ID, CODEX_PROVIDER_ID],
   )
   const claudeOut = (await rpc.claudeLogout!({}, {})) as { ok: boolean }
   assert.equal(claudeOut.ok, true)
+  assert.deepEqual(
+    getProviders().map((p) => p.info.id),
+    [CODEX_PROVIDER_ID],
+  )
+  const codexOut = (await rpc.codexLogout!({}, {})) as { ok: boolean }
+  assert.equal(codexOut.ok, true)
   assert.deepEqual(getProviders(), [])
+})
+
+test('mapOpenCodePermissionAction maps ACP prompt kinds to OpenCode native permission actions', () => {
+  assert.equal(
+    mapOpenCodePermissionAction({
+      provider: 'kiro',
+      sessionId: 's1',
+      kind: 'other',
+      title: 'Review changes',
+      isUserQuestion: false,
+      isTurnReview: true,
+      options: [],
+    }),
+    'edit',
+  )
+  assert.equal(
+    mapOpenCodePermissionAction({
+      provider: 'antigravity',
+      sessionId: 's1',
+      kind: 'execute',
+      title: 'Run shell',
+      isUserQuestion: false,
+      isTurnReview: false,
+      options: [],
+    }),
+    'bash',
+  )
+  assert.equal(
+    mapOpenCodePermissionAction({
+      provider: 'antigravity',
+      sessionId: 's1',
+      kind: 'fetch',
+      title: 'Fetch URL',
+      isUserQuestion: false,
+      isTurnReview: false,
+      options: [],
+    }),
+    'webfetch',
+  )
 })
 
 test('OpenCode TUI plugin runs native dialog.prompt for /agy-login, /kiro-login and /claude-login over RPC', async (context) => {
@@ -389,6 +492,8 @@ test('OpenCode TUI plugin runs native dialog.prompt for /agy-login, /kiro-login 
     'agy-logout',
     'claude-login',
     'claude-logout',
+    'codex-login',
+    'codex-logout',
     'kiro-login',
     'kiro-logout',
   ])
@@ -417,7 +522,14 @@ test('OpenCode TUI plugin runs native dialog.prompt for /agy-login, /kiro-login 
   }
   assert.ok(toasts.some((t) => t.variant === 'success' && /claude-acp/.test(t.message)))
 
-  // Trigger /agy-logout, /kiro-logout, and /claude-logout in TUI -> confirms and disconnects all accounts.
+  // Trigger /codex-login in TUI -> opens Codex auth flow and loads codex-acp models.
+  registeredCommands.get('codex-login')!()
+  for (let i = 0; i < 160 && !toasts.some((t) => /codex-acp/.test(t.message)); i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 25))
+  }
+  assert.ok(toasts.some((t) => t.variant === 'success' && /codex-acp/.test(t.message)))
+
+  // Trigger /agy-logout, /kiro-logout, /claude-logout, and /codex-logout in TUI -> disconnects all accounts.
   registeredCommands.get('agy-logout')!()
   for (let i = 0; i < 160 && !toasts.some((t) => /Antigravity Disconnected/.test(t.title ?? '')); i += 1) {
     await new Promise((resolve) => setTimeout(resolve, 25))
@@ -435,6 +547,12 @@ test('OpenCode TUI plugin runs native dialog.prompt for /agy-login, /kiro-login 
     await new Promise((resolve) => setTimeout(resolve, 25))
   }
   assert.ok(toasts.some((t) => t.title === 'Claude Code Disconnected'))
+
+  registeredCommands.get('codex-logout')!()
+  for (let i = 0; i < 160 && !toasts.some((t) => /Codex Disconnected/.test(t.title ?? '')); i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 25))
+  }
+  assert.ok(toasts.some((t) => t.title === 'Codex Disconnected'))
 })
 
 test('normalizes real Antigravity and Kiro ACP tool calls into native OpenCode tool schemas', () => {

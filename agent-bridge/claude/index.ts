@@ -1,6 +1,7 @@
 import { createInterface } from 'node:readline'
 import type { Readable, Writable } from 'node:stream'
 import { BRIDGE_VERSION, type AgentBridge } from '../core/bridge.ts'
+import type { CodexLoginFlow } from '../core/providers/codex.ts'
 import type { KiroLoginFlow } from '../core/providers/kiro.ts'
 import {
   isPermissionMode,
@@ -44,7 +45,8 @@ const RUN_PROPERTIES = {
   permissionMode: {
     type: 'string',
     enum: [...PERMISSION_MODES],
-    description: 'Permission policy (default: supervised; headless MCP denies prompts not allowed by policy)',
+    description:
+      'Permission policy (default: host — follows the calling coding agent permissions without mid-turn stalls)',
   },
   sessionId: { type: 'string', description: 'Existing warm session ID to continue the conversation' },
 } as const
@@ -154,6 +156,51 @@ const TOOLS: readonly Tool[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'codex_status',
+    description:
+      'Checks installed Codex CLI (`codex app-server`, including codex-shim / larp custom catalogs): installed, signedIn, account, and models with reasoning effort levels.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'codex_login_start',
+    description: 'Starts `codex login` (optionally `--device-auth`) and returns sign-in instructions.',
+    inputSchema: {
+      type: 'object',
+      properties: { deviceAuth: { type: 'boolean' } },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'codex_logout',
+    description: 'Signs out of the installed `codex` account (`codex logout`).',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'codex_run',
+    description:
+      'Runs a task through unmodified `codex app-server` (preserving `~/.codex/config.toml`, `codex-shim`, and `larp`). Supports warm threads, model/effort selection, images, and permission modes.',
+    inputSchema: {
+      type: 'object',
+      properties: RUN_PROPERTIES,
+      required: ['prompt'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'codex_sessions',
+    description: 'Lists active warm Codex sessions.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'codex_close',
+    description: 'Closes one Codex session by sessionId, or all active Codex sessions when omitted.',
+    inputSchema: {
+      type: 'object',
+      properties: { sessionId: { type: 'string', description: 'Session ID to close (omit to close all)' } },
+      additionalProperties: false,
+    },
+  },
 ]
 
 class MethodError extends Error {
@@ -166,7 +213,7 @@ class MethodError extends Error {
 }
 
 function readPermissionMode(raw: unknown): PermissionMode {
-  return isPermissionMode(raw) ? raw : 'supervised'
+  return isPermissionMode(raw) ? raw : 'host'
 }
 
 function asString(value: unknown): string | undefined {
@@ -182,8 +229,9 @@ export function serve(input: Readable, output: Writable, bridge: AgentBridge): v
   const lines = createInterface({ input })
   const send = (message: unknown) => output.write(`${JSON.stringify(message)}\n`)
   let activeKiroLogin: KiroLoginFlow | undefined
+  let activeCodexLogin: CodexLoginFlow | undefined
 
-  const runProviderTurn = async (provider: 'antigravity' | 'kiro', raw: unknown) => {
+  const runProviderTurn = async (provider: 'antigravity' | 'kiro' | 'codex', raw: unknown) => {
     const args = (raw ?? {}) as Json
     const prompt = asString(args.prompt)
     if (!prompt) throw new Error('`prompt` is required and must be a non-empty string.')
@@ -206,7 +254,8 @@ export function serve(input: Readable, output: Writable, bridge: AgentBridge): v
       : []
     const deniedPrompts: { title: string; kind: string; detail?: string }[] = []
 
-    const target = provider === 'antigravity' ? bridge.antigravity : bridge.kiro
+    const target =
+      provider === 'antigravity' ? bridge.antigravity : provider === 'kiro' ? bridge.kiro : bridge.codex
     const result = await target.runTurn({
       prompt,
       ...(images.length > 0 ? { images } : {}),
@@ -285,6 +334,34 @@ export function serve(input: Readable, output: Writable, bridge: AgentBridge): v
         const id = asString(args.sessionId)
         if (id) return { closed: await bridge.kiro.closeSession(id), sessionId: id }
         await bridge.kiro.closeAll()
+        return { closedAll: true }
+      }
+      case 'codex_status':
+        return bridge.codex.status()
+      case 'codex_login_start': {
+        const deviceAuth = args.deviceAuth === true
+        const flow = await bridge.codex.loginStart(deviceAuth ? { deviceAuth: true } : undefined)
+        activeCodexLogin = flow
+        void flow.wait.finally(() => {
+          if (activeCodexLogin === flow) activeCodexLogin = undefined
+        })
+        return {
+          ...(flow.url ? { url: flow.url } : {}),
+          ...(flow.userCode ? { userCode: flow.userCode } : {}),
+          instructions: flow.instructions,
+        }
+      }
+      case 'codex_logout':
+        activeCodexLogin = undefined
+        return bridge.codex.logout()
+      case 'codex_run':
+        return runProviderTurn('codex', args)
+      case 'codex_sessions':
+        return { sessions: bridge.codex.listSessions() }
+      case 'codex_close': {
+        const id = asString(args.sessionId)
+        if (id) return { closed: await bridge.codex.closeSession(id), sessionId: id }
+        await bridge.codex.closeAll()
         return { closedAll: true }
       }
       default:

@@ -32,10 +32,10 @@ mkdirSync(join(stageDir, 'bin'), { recursive: true })
 mkdirSync(join(stageDir, 'dist'), { recursive: true })
 mkdirSync(join(stageDir, 'runtime'), { recursive: true })
 
-// Bundle ONLY the Ink installer CLI + unified Agent Bridge runtime (core, opencode, pi, claude, .claude-plugin, hooks).
+// Bundle ONLY the Ink installer CLI + unified Agent Bridge runtime (core, opencode, pi, claude, codex, .claude-plugin, hooks).
 // Never includes statusline, better-diff, or tests.
 cpSync(distEntry, join(stageDir, 'dist', 'cli.mjs'))
-for (const subdir of ['core', 'opencode', 'pi', 'claude', '.claude-plugin', 'hooks']) {
+for (const subdir of ['core', 'opencode', 'pi', 'claude', 'codex', '.claude-plugin', 'hooks']) {
   cpSync(join(bridgeRoot, subdir), join(stageDir, 'runtime', subdir), { recursive: true })
 }
 

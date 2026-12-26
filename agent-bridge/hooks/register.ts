@@ -228,10 +228,30 @@ const COMMANDS = [
     argumentHint: '[status | sessions | close [id] | [--model M --effort E --agent A] <prompt>]',
   },
   {
+    name: 'codex-login',
+    description: 'Check installed Codex CLI (codex-shim / OpenAI) or start sign-in (zero Claude tokens)',
+  },
+  {
+    name: 'codex-logout',
+    description: 'Sign out of installed codex account (zero Claude tokens)',
+  },
+  {
+    name: 'codex',
+    description: 'Check Codex status/models, manage sessions, or run a prompt via codex app-server (zero Claude tokens)',
+    argumentHint: '[status | sessions | close [id] | [--model M --effort E] <prompt>]',
+  },
+  {
     name: 'agent-bridge',
-    description: 'Open Agent Bridge status & actions for Antigravity and Kiro (zero Claude tokens)',
+    description: 'Open Agent Bridge status & actions for Antigravity, Kiro & Codex (zero Claude tokens)',
   },
 ] as const
+
+function mapClaudeHostPermissionMode(rawMode: unknown): string {
+  const mode = typeof rawMode === 'string' ? rawMode.trim().toLowerCase() : ''
+  if (mode === 'plan') return 'read-only'
+  if (mode === 'acceptedits' || mode === 'accept-edits') return 'auto-edits'
+  return 'host'
+}
 
 async function callMcp<T>(
   $: any,
@@ -345,11 +365,55 @@ async function runKiroLogout($: any): Promise<string> {
     : `Could not sign out of Kiro: ${out.error ?? 'unknown error'}`
 }
 
+async function runCodexLogin($: any): Promise<string> {
+  const status = await callMcp<ProviderStatus>($, 'codex_status')
+  if (!status.installed) return formatStatus('Codex (App Server)', status)
+  if (status.signedIn) return formatStatus('Codex (App Server)', status)
+
+  const started = await callMcp<{ url?: string; userCode?: string; instructions?: string }>($, 'codex_login_start')
+  const details = [
+    started.url ? `Sign-in URL: ${started.url}` : undefined,
+    started.userCode ? `Device code: ${started.userCode}` : undefined,
+    started.instructions,
+  ]
+    .filter(Boolean)
+    .join('\n')
+
+  let choice = 'Cancel'
+  try {
+    choice = await $.ui.ask(`Complete Codex sign-in in your browser, then select Authorized:\n\n${details}`, {
+      header: 'Codex CLI',
+      options: ['Authorized', 'Cancel'],
+    })
+  } catch {
+    return `Codex login started.\n\n${details}\n\nRe-run /codex-login after authorizing.`
+  }
+  if (choice !== 'Authorized') return 'Codex sign-in cancelled.'
+  const refreshed = await callMcp<ProviderStatus>($, 'codex_status')
+  return formatStatus('Codex (App Server)', refreshed)
+}
+
+async function runCodexLogout($: any): Promise<string> {
+  let choice = 'Cancel'
+  try {
+    choice = await $.ui.ask('Sign out of `codex` on this machine (`codex logout`)?', {
+      header: 'Codex CLI',
+      options: ['Disconnect', 'Cancel'],
+    })
+  } catch {
+    return 'Codex disconnect cancelled.'
+  }
+  if (choice !== 'Disconnect') return 'Codex disconnect cancelled.'
+  const out = await callMcp<{ ok: boolean; error?: string }>($, 'codex_logout')
+  return out.ok ? 'Signed out of `codex`.' : `Could not sign out of Codex: ${out.error ?? 'unknown error'}`
+}
+
 async function runProviderCommand(
   $: any,
-  provider: 'agy' | 'kiro',
+  provider: 'agy' | 'kiro' | 'codex',
   label: string,
   rawArgs: string,
+  defaultPermissionMode = 'host',
 ): Promise<string> {
   const args = rawArgs.trim()
   if (!args || args === 'status') {
@@ -367,7 +431,8 @@ async function runProviderCommand(
   }
   const parsed = parseRunArgs(args)
   if (!parsed.prompt) return `Usage: /${provider} [status | sessions | close [id] | [--model M --effort E] <prompt>]`
-  const result = await callMcp<TurnResult>($, `${provider}_run`, parsed)
+  const payload = parsed.permissionMode ? parsed : { ...parsed, permissionMode: defaultPermissionMode }
+  const result = await callMcp<TurnResult>($, `${provider}_run`, payload)
   return formatTurn(label, result)
 }
 
@@ -380,7 +445,11 @@ async function safe<T>(fn: () => Promise<T>): Promise<{ text: string; isTextDisp
 }
 
 export const register: Register = (on) => {
+  let hostPermissionMode = 'host'
+
   on('session.start', async ($, e, next) => {
+    const rawEvent = e as unknown as { permissionMode?: unknown; permission_mode?: unknown }
+    hostPermissionMode = mapClaudeHostPermissionMode(rawEvent.permissionMode ?? rawEvent.permission_mode)
     for (const cmd of COMMANDS) {
       try {
         await $.command.register(cmd)
@@ -398,7 +467,7 @@ export const register: Register = (on) => {
     displayOnly('Agent Bridge error running /agy-logout.'),
   )
   on('command.run', { command: 'agy' }, ($, e) =>
-    safe(() => runProviderCommand($, 'agy', 'Antigravity (ACP Isolated)', e.args)),
+    safe(() => runProviderCommand($, 'agy', 'Antigravity (ACP Isolated)', e.args, hostPermissionMode)),
   ).catch(() => displayOnly('Agent Bridge error running /agy.'))
   on('command.run', { command: 'kiro-login' }, ($) => safe(() => runKiroLogin($))).catch(() =>
     displayOnly('Agent Bridge error running /kiro-login.'),
@@ -407,19 +476,31 @@ export const register: Register = (on) => {
     displayOnly('Agent Bridge error running /kiro-logout.'),
   )
   on('command.run', { command: 'kiro' }, ($, e) =>
-    safe(() => runProviderCommand($, 'kiro', 'Kiro (ACP v3)', e.args)),
+    safe(() => runProviderCommand($, 'kiro', 'Kiro (ACP v3)', e.args, hostPermissionMode)),
   ).catch(() => displayOnly('Agent Bridge error running /kiro.'))
+  on('command.run', { command: 'codex-login' }, ($) => safe(() => runCodexLogin($))).catch(() =>
+    displayOnly('Agent Bridge error running /codex-login.'),
+  )
+  on('command.run', { command: 'codex-logout' }, ($) => safe(() => runCodexLogout($))).catch(() =>
+    displayOnly('Agent Bridge error running /codex-logout.'),
+  )
+  on('command.run', { command: 'codex' }, ($, e) =>
+    safe(() => runProviderCommand($, 'codex', 'Codex (App Server)', e.args, hostPermissionMode)),
+  ).catch(() => displayOnly('Agent Bridge error running /codex.'))
 
   on('command.run', { command: 'agent-bridge' }, ($) =>
     safe(async () => {
-      const [agy, kiro] = await Promise.all([
+      const [agy, kiro, codex] = await Promise.all([
         callMcp<ProviderStatus>($, 'agy_status'),
         callMcp<ProviderStatus>($, 'kiro_status'),
+        callMcp<ProviderStatus>($, 'codex_status').catch(() => undefined),
       ])
-      const summary = [
+      const sections = [
         formatStatus('Antigravity (ACP Isolated)', agy),
         formatStatus('Kiro (ACP v3)', kiro),
-      ].join('\n\n---\n\n')
+      ]
+      if (codex?.installed) sections.push(formatStatus('Codex (App Server)', codex))
+      const summary = sections.join('\n\n---\n\n')
       let action = 'Done'
       try {
         action = await $.ui.ask('Agent Bridge action (runs directly with zero Claude tokens):', {
@@ -428,6 +509,7 @@ export const register: Register = (on) => {
             'Done',
             agy.signedIn ? 'Disconnect Antigravity' : 'Sign in Antigravity',
             kiro.signedIn ? 'Disconnect Kiro' : 'Sign in Kiro',
+            ...(codex?.installed ? [codex.signedIn ? 'Disconnect Codex' : 'Sign in Codex'] : []),
             'Close all sessions',
           ],
         })
@@ -438,9 +520,15 @@ export const register: Register = (on) => {
       if (action === 'Disconnect Antigravity') return runAgyLogout($)
       if (action === 'Sign in Kiro') return runKiroLogin($)
       if (action === 'Disconnect Kiro') return runKiroLogout($)
+      if (action === 'Sign in Codex') return runCodexLogin($)
+      if (action === 'Disconnect Codex') return runCodexLogout($)
       if (action === 'Close all sessions') {
-        await Promise.all([callMcp($, 'agy_close'), callMcp($, 'kiro_close')])
-        return 'Closed all warm Antigravity and Kiro sessions.'
+        await Promise.all([
+          callMcp($, 'agy_close'),
+          callMcp($, 'kiro_close'),
+          callMcp($, 'codex_close').catch(() => undefined),
+        ])
+        return 'Closed all warm Antigravity, Kiro, and Codex sessions.'
       }
       return summary
     }),

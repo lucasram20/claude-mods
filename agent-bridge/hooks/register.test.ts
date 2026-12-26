@@ -66,7 +66,7 @@ const AGY_SIGNED_IN = {
   ],
 }
 
-test('registers all 7 zero-token slash commands on session.start', async ($, on) => {
+test('registers all 10 zero-token slash commands on session.start', async ($, on) => {
   const registered: string[] = []
   on('session.start', () => ({ cwd: '/repo' }))
   on('command.register', (_$, e) => {
@@ -79,6 +79,9 @@ test('registers all 7 zero-token slash commands on session.start', async ($, on)
     'agy',
     'agy-login',
     'agy-logout',
+    'codex',
+    'codex-login',
+    'codex-logout',
     'kiro',
     'kiro-login',
     'kiro-logout',
@@ -170,6 +173,7 @@ test('/kiro runs prompts directly through kiro_run with parsed flags and reports
     model: 'claude-sonnet-5.6',
     effort: 'xhigh',
     prompt: 'review diff',
+    permissionMode: 'host',
   })
   expect(res.isTextDisplayOnly).toBe(true)
   expect(res.text).toMatch(/All checks look clean\./)

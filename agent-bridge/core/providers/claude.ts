@@ -28,7 +28,7 @@ const DEFAULT_WAITS = {
   reply: 30_000,
   loginStart: 30_000,
   loginFinish: 300_000,
-  prompt: 600_000,
+  prompt: 1_800_000,
   idle: 15 * 60_000,
 }
 
@@ -99,6 +99,7 @@ interface ActiveTurn {
   toolCalls: Map<string, RecordedToolCall>
   usage?: TurnUsage
   permissionMode: PermissionMode
+  delegateHostPermissions?: boolean
   onEvent?: (event: TurnEvent) => void
   onPermission?: TurnRequest['onPermission']
   resolve: (result: TurnResult) => void
@@ -575,6 +576,7 @@ export function createClaudeProvider(options: ClaudeProviderOptions = {}): Claud
       prompt,
       raw,
       sessionApproved: session.sessionApproved,
+      delegateHostPermissions: session.activeTurn?.delegateHostPermissions,
     })
 
     if (disposition === 'allow') {
@@ -586,12 +588,16 @@ export function createClaudeProvider(options: ClaudeProviderOptions = {}): Claud
       if (!askHost) {
         allowed = false
       } else {
-        const decision = await askHost(prompt)
-        if (decision.outcome === 'selected' && decision.optionId === 'allow_once') {
-          allowed = true
-          if (decision.rememberForSession && !isUserQuestion) {
-            session.sessionApproved = true
+        try {
+          const decision = await askHost(prompt)
+          if (decision.outcome === 'selected' && decision.optionId === 'allow_once') {
+            allowed = true
+            if (decision.rememberForSession && !isUserQuestion) {
+              session.sessionApproved = true
+            }
           }
+        } catch {
+          allowed = false
         }
       }
     }
@@ -996,6 +1002,7 @@ export function createClaudeProvider(options: ClaudeProviderOptions = {}): Claud
           streamedThoughts: false,
           toolCalls: new Map(),
           permissionMode: desiredMode,
+          ...(request.delegateHostPermissions ? { delegateHostPermissions: true } : {}),
           onEvent: request.onEvent,
           onPermission: request.onPermission,
           resolve,

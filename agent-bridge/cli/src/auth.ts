@@ -6,6 +6,7 @@ export interface BridgeAuthStatus {
   antigravity: ProviderStatus
   kiro: ProviderStatus
   claude: ProviderStatus
+  codex: ProviderStatus
 }
 
 export function createCliBridge(profileDir?: string): AgentBridge {
@@ -15,12 +16,13 @@ export function createCliBridge(profileDir?: string): AgentBridge {
 }
 
 export async function fetchAuthStatus(bridge: AgentBridge): Promise<BridgeAuthStatus> {
-  const [antigravity, kiro, claude] = await Promise.all([
+  const [antigravity, kiro, claude, codex] = await Promise.all([
     bridge.antigravity.status(),
     bridge.kiro.status(),
     bridge.claude.status(),
+    bridge.codex.status(),
   ])
-  return { antigravity, kiro, claude }
+  return { antigravity, kiro, claude, codex }
 }
 
 export async function openAuthUrl(url: string): Promise<void> {

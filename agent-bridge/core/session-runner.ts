@@ -48,6 +48,7 @@ interface ActiveTurnState {
   toolCalls: Map<string, RecordedToolCall>
   usage?: TurnUsage
   permissionMode: PermissionMode
+  delegateHostPermissions?: boolean
   onEvent?: (event: TurnEvent) => void
   onPermission?: TurnRequest['onPermission']
 }
@@ -162,12 +163,18 @@ function extractToolInput(
 
 function cleanShellOutputWrapper(text: string): string {
   const normalized = text.replace(/\r\n/g, '\n').trim()
-  // Antigravity ACP wraps successful run_command output with "Command exited with code 0.\n\nCommand output:\n..."
-  const agyOk = /^Command exited with code 0\.\s*\n+Command output:\n([\s\S]*)$/.exec(normalized)
-  if (agyOk?.[1] !== undefined) return agyOk[1].trim()
-  // Kiro ACP wraps successful shell output with "Output:\n...\n\nExit Code: 0"
-  const kiroOk = /^Output:\n([\s\S]*?)\n+Exit Code:\s*0$/.exec(normalized)
-  if (kiroOk?.[1] !== undefined) return kiroOk[1].trim()
+  // Antigravity ACP wraps run_command output with "Command exited with code N.\n\nCommand output:\n..."
+  const agyMatch = /^Command exited with code (\d+)\.\s*\n+Command output:\n([\s\S]*)$/.exec(normalized)
+  if (agyMatch?.[2] !== undefined) {
+    const body = agyMatch[2].trim()
+    return agyMatch[1] === '0' ? body : body ? `${body}\n\nExit code: ${agyMatch[1]}` : `Exit code: ${agyMatch[1]}`
+  }
+  // Kiro ACP wraps shell output with "Output:\n...\n\nExit Code: N"
+  const kiroMatch = /^Output:\n([\s\S]*?)\n+Exit Code:\s*(\d+)$/.exec(normalized)
+  if (kiroMatch?.[1] !== undefined) {
+    const body = kiroMatch[1].trim()
+    return kiroMatch[2] === '0' ? body : body ? `${body}\n\nExit code: ${kiroMatch[2]}` : `Exit code: ${kiroMatch[2]}`
+  }
   // Kiro ACP wraps read_file output in <file name="..." ...>\n<content>\n...\n</content>\n</file>
   const kiroFile = /^<file\b[^>]*>\s*<content>\n?([\s\S]*?)\n?<\/content>\s*<\/file>$/.exec(normalized)
   if (kiroFile?.[1] !== undefined) return kiroFile[1].trimEnd()
@@ -181,7 +188,9 @@ function combineToolOutputs(contentText: string, rawOutputText: string): string 
   if (!b) return a.slice(0, MAX_TOOL_OUTPUT_CHARS)
   // Prefer clean non-duplicated output when both content and rawOutput report the same payload.
   if (a === b || a.includes(b)) return (b.length > 0 && a.length > b.length && b.length >= a.length * 0.5 ? b : a).slice(0, MAX_TOOL_OUTPUT_CHARS)
-  if (b.includes(a)) return a.slice(0, MAX_TOOL_OUTPUT_CHARS)
+  if (b.includes(a)) return b.slice(0, MAX_TOOL_OUTPUT_CHARS)
+  const stripExit = (s: string) => s.replace(/\n+Exit code:\s*\d+\s*$/i, '').trim()
+  if (stripExit(a) && stripExit(a) === stripExit(b)) return (a.length >= b.length ? a : b).slice(0, MAX_TOOL_OUTPUT_CHARS)
   return `${a}\n${b}`.slice(0, MAX_TOOL_OUTPUT_CHARS)
 }
 
@@ -505,9 +514,16 @@ export function createSessionPool(options: SessionPoolOptions) {
 
     if (kind === 'tool_call' || kind === 'tool_call_update' || kind === 'tool_call_content_chunk') {
       const toolCallId = typeof update.toolCallId === 'string' ? update.toolCallId : `call-${turn.toolCalls.size + 1}`
-      // Drop Kiro's internal `fetch_cloud_config` background tool calls (matching T3 Code).
+      // Drop Kiro internal background calls (`fetch_cloud_config` and contextual hook invocations) so they never pollute user tool cards.
       const kiroMeta = asRecord(asRecord(update._meta)?.kiro)
-      if (session.provider === 'kiro' && kiroMeta?.toolId === 'fetch_cloud_config') {
+      const isKiroInternal =
+        session.provider === 'kiro' &&
+        (kiroMeta?.toolId === 'fetch_cloud_config' ||
+          kiroMeta?.actionType === 'ContextualHookInvoked' ||
+          update.name === 'ContextualHookInvoked' ||
+          toolCallId.endsWith('-hook') ||
+          (typeof update.title === 'string' && /^ContextualHookInvoked\b/i.test(update.title.trim())))
+      if (isKiroInternal) {
         session.hiddenToolCallIds.add(toolCallId)
       }
       if (session.hiddenToolCallIds.has(toolCallId)) {
@@ -570,6 +586,7 @@ export function createSessionPool(options: SessionPoolOptions) {
       prompt,
       raw,
       sessionApproved: session.sessionApproved,
+      delegateHostPermissions: session.activeTurn?.delegateHostPermissions,
     })
 
     if (disposition === 'allow' || disposition === 'deny') {
@@ -582,11 +599,15 @@ export function createSessionPool(options: SessionPoolOptions) {
       return toAcpPermissionResult(pickPermissionDecision('deny', prompt))
     }
 
-    const decision = await askHost(prompt)
-    if (decision.outcome === 'selected' && decision.rememberForSession && !prompt.isUserQuestion) {
-      session.sessionApproved = true
+    try {
+      const decision = await askHost(prompt)
+      if (decision.outcome === 'selected' && decision.rememberForSession && !prompt.isUserQuestion) {
+        session.sessionApproved = true
+      }
+      return toAcpPermissionResult(decision)
+    } catch {
+      return toAcpPermissionResult({ outcome: 'cancelled' })
     }
-    return toAcpPermissionResult(decision)
   }
 
   const getOrCreateSession = async (request: TurnRequest): Promise<ManagedSession> => {
@@ -660,15 +681,26 @@ export function createSessionPool(options: SessionPoolOptions) {
       thoughts: '',
       toolCalls: new Map(),
       permissionMode,
+      ...(request.delegateHostPermissions ? { delegateHostPermissions: true } : {}),
       onEvent: request.onEvent,
       onPermission: request.onPermission,
     }
     session.activeTurn = turn
 
     let aborted = false
+    let cancelRetryTimer: NodeJS.Timeout | undefined
+    const sendCancel = () => {
+      if (session.client.isClosed()) return
+      void session.client.notify('session/cancel', { sessionId: session.nativeSessionId }).catch(() => undefined)
+    }
     const onAbort = () => {
       aborted = true
-      void session.client.notify('session/cancel', { sessionId: session.nativeSessionId }).catch(() => undefined)
+      sendCancel()
+      // Kiro 2.27+ can drop an early `session/cancel` sent right after `session/prompt`; retry once (matches T3 Code).
+      cancelRetryTimer = setTimeout(() => {
+        if (session.activeTurn === turn) sendCancel()
+      }, 600)
+      cancelRetryTimer.unref()
     }
     if (request.signal) {
       if (request.signal.aborted) {
@@ -723,6 +755,7 @@ export function createSessionPool(options: SessionPoolOptions) {
       }
       throw error
     } finally {
+      if (cancelRetryTimer) clearTimeout(cancelRetryTimer)
       request.signal?.removeEventListener('abort', onAbort)
       session.activeTurn = undefined
       if (sessions.has(session.bridgeSessionId)) {

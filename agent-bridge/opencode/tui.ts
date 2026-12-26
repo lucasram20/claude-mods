@@ -6,6 +6,7 @@ interface StatusResponse {
   antigravity: ProviderStatus
   kiro: ProviderStatus
   claude: ProviderStatus
+  codex?: ProviderStatus
   permissionMode: PermissionMode
   kiroAgent?: string
   sessions: readonly { sessionId: string; provider: string; model?: string; turns: number }[]
@@ -38,9 +39,10 @@ interface SimpleResult {
 }
 
 const MODE_DESCRIPTIONS: Readonly<Record<PermissionMode, string>> = {
-  supervised: 'Auto-allow workspace reads; prompt on writes and shell commands (default)',
+  host: 'Follow OpenCode agent permissions (Build / Plan / opencode.json rules — default)',
+  supervised: 'Auto-allow workspace reads; prompt on writes, reviews, and shell commands',
   'auto-edits': 'Auto-allow reads and in-workspace edits; prompt on shell commands',
-  'full-access': 'Auto-approve one-time grants (Kiro autopilot on; agy & Claude Code allow_once)',
+  'full-access': 'Auto-approve one-time grants (Kiro autopilot on; agy, Claude & Codex allow_once)',
   'read-only': 'Allow workspace reads only; deny all writes and commands',
 }
 
@@ -338,6 +340,98 @@ export function createOpenCodeTuiPlugin(): Plugin.Definition {
         }
       }
 
+      const runCodexLogin = async () => {
+        context.ui.toast.show({
+          title: 'Codex (App Server)',
+          message: 'Checking installed Codex CLI account & codex-shim catalog...',
+          variant: 'info',
+        })
+        let started: KiroStartResponse
+        try {
+          started = (await rpc().codexLoginStart({}, loc())) as KiroStartResponse
+        } catch (error) {
+          await context.ui.dialog.alert({
+            title: 'Codex Sign-In Failed',
+            message: (error as Error).message,
+          })
+          return
+        }
+
+        if (!started.ok) {
+          await context.ui.dialog.alert({
+            title: 'Codex Unavailable',
+            message: started.error ?? 'Install Codex CLI from https://developers.openai.com/codex/cli and try again.',
+          })
+          return
+        }
+
+        if (started.alreadySignedIn) {
+          context.ui.toast.show({
+            title: 'Codex Ready',
+            message: `Using installed codex CLI (${started.account ?? 'ready'}) — ${started.modelsCount ?? 0} models in /models (provider: codex-acp).`,
+            variant: 'success',
+          })
+          return
+        }
+
+        const waitPromise = rpc().codexLoginWait({}, loc()) as Promise<SimpleResult>
+        const proceed = await context.ui.dialog.confirm({
+          title: 'Codex CLI Sign-In',
+          message: [
+            started.instructions ?? 'Complete Codex sign-in in your browser.',
+            started.userCode ? `\nDevice code: ${started.userCode}` : '',
+            started.url ? `\nURL: ${started.url}` : '',
+            '\nPress Continue once you have authorized in the browser, or Cancel to abort.',
+          ]
+            .filter(Boolean)
+            .join('\n'),
+          label: { confirm: 'Continue', cancel: 'Cancel' },
+        })
+
+        if (!proceed) {
+          await rpc().codexLoginCancel({}, loc()).catch(() => undefined)
+          context.ui.toast.show({ title: 'Codex Sign-In', message: 'Sign-in cancelled.', variant: 'warning' })
+          return
+        }
+
+        const finished = await waitPromise
+        if (finished.ok) {
+          context.ui.toast.show({
+            title: 'Codex Ready',
+            message: `Signed in! ${finished.modelsCount ?? 0} models added to /models (provider: codex-acp).`,
+            variant: 'success',
+          })
+        } else {
+          await context.ui.dialog.alert({
+            title: 'Codex Sign-In Failed',
+            message: finished.error ?? 'codex login did not complete.',
+          })
+        }
+      }
+
+      const runCodexLogout = async () => {
+        const confirmed = await context.ui.dialog.confirm({
+          title: 'Disconnect Codex (`codex`)',
+          message:
+            'Sign out of `codex` on this machine and unload codex-acp models?\n\nThis runs `codex logout`.',
+          label: { confirm: 'Disconnect', cancel: 'Cancel' },
+        })
+        if (!confirmed) return
+        const result = (await rpc().codexLogout({}, loc())) as SimpleResult
+        if (result.ok) {
+          context.ui.toast.show({
+            title: 'Codex Disconnected',
+            message: 'Signed out of codex CLI and removed codex-acp models.',
+            variant: 'info',
+          })
+        } else {
+          await context.ui.dialog.alert({
+            title: 'Codex Disconnect Failed',
+            message: result.error ?? 'Could not run `codex logout`.',
+          })
+        }
+      }
+
       const openControlPanel = async () => {
         let status: StatusResponse
         try {
@@ -368,8 +462,14 @@ export function createOpenCodeTuiPlugin(): Plugin.Definition {
             ? `Signed in (${status.claude.account ?? 'claude'}) · ${status.claude.models?.length ?? 0} models (claude-acp)`
             : 'Signed out'
 
+        const codexSummary = !status.codex?.installed
+          ? 'Not installed'
+          : status.codex.signedIn
+            ? `Ready (${status.codex.account ?? 'codex'}) · ${status.codex.models?.length ?? 0} models (codex-acp)`
+            : 'Signed out'
+
         const choice = await context.ui.dialog.select<string>({
-          title: 'Agent Bridge — Antigravity, Kiro & Claude Code',
+          title: 'Agent Bridge — Antigravity, Kiro, Claude Code & Codex',
           placeholder: 'Choose an action...',
           options: [
             {
@@ -416,9 +516,23 @@ export function createOpenCodeTuiPlugin(): Plugin.Definition {
                 ]
               : []),
             {
+              title: 'Codex: Check / Sign in (codex app-server)',
+              value: 'codex-login',
+              description: codexSummary,
+            },
+            ...(status.codex?.signedIn
+              ? [
+                  {
+                    title: 'Codex: Disconnect account (codex logout)',
+                    value: 'codex-logout',
+                    description: 'Sign out of installed codex CLI and unload codex-acp models',
+                  },
+                ]
+              : []),
+            {
               title: 'Refresh models in /models',
               value: 'refresh',
-              description: 'Re-probe agy acp, kiro-cli, and claude and update the OpenCode model picker',
+              description: 'Re-probe agy acp, kiro-cli, claude, and codex and update the OpenCode model picker',
             },
             {
               title: `Permission mode: ${status.permissionMode}`,
@@ -435,7 +549,7 @@ export function createOpenCodeTuiPlugin(): Plugin.Definition {
             {
               title: `Close warm sessions (${status.sessions.length} active)`,
               value: 'close',
-              description: 'Stops running agy / kiro-cli / claude background processes',
+              description: 'Stops running agy / kiro-cli / claude / codex background processes',
             },
           ],
         })
@@ -447,11 +561,13 @@ export function createOpenCodeTuiPlugin(): Plugin.Definition {
         if (choice === 'kiro-logout') return runKiroLogout()
         if (choice === 'claude-login') return runClaudeLogin()
         if (choice === 'claude-logout') return runClaudeLogout()
+        if (choice === 'codex-login') return runCodexLogin()
+        if (choice === 'codex-logout') return runCodexLogout()
         if (choice === 'refresh') {
           const updated = (await rpc().refresh({}, loc())) as StatusResponse
           context.ui.toast.show({
             title: 'Agent Bridge Refreshed',
-            message: `agy-acp: ${updated.antigravity.models?.length ?? 0} · kiro-acp: ${updated.kiro.models?.length ?? 0} · claude-acp: ${updated.claude?.models?.length ?? 0} models`,
+            message: `agy-acp: ${updated.antigravity.models?.length ?? 0} · kiro-acp: ${updated.kiro.models?.length ?? 0} · claude-acp: ${updated.claude?.models?.length ?? 0} · codex-acp: ${updated.codex?.models?.length ?? 0} models`,
             variant: 'success',
           })
           return
@@ -565,12 +681,30 @@ export function createOpenCodeTuiPlugin(): Plugin.Definition {
             run: () => void runClaudeLogout(),
           },
           {
-            id: 'agent-bridge.menu',
-            title: 'Agent Bridge: Antigravity, Kiro & Claude Code',
-            description: 'Manage Antigravity, Kiro, and Claude Code models, sign-in, and permissions',
+            id: 'agent-bridge.codex-login',
+            title: 'Codex: Sign in / Check CLI account',
+            description: 'Verify or sign in to Codex CLI (including codex-shim / larp catalog) and load codex-acp models',
             group: 'Agent Bridge',
             palette: true,
-            slash: { name: 'agent-bridge', aliases: ['agy', 'kiro', 'claude'] },
+            slash: { name: 'codex-login' },
+            run: () => void runCodexLogin(),
+          },
+          {
+            id: 'agent-bridge.codex-logout',
+            title: 'Codex: Disconnect CLI account',
+            description: 'Sign out of codex CLI and unload codex-acp models',
+            group: 'Agent Bridge',
+            palette: true,
+            slash: { name: 'codex-logout' },
+            run: () => void runCodexLogout(),
+          },
+          {
+            id: 'agent-bridge.menu',
+            title: 'Agent Bridge: Antigravity, Kiro, Claude Code & Codex',
+            description: 'Manage Antigravity, Kiro, Claude Code, and Codex models, sign-in, and permissions',
+            group: 'Agent Bridge',
+            palette: true,
+            slash: { name: 'agent-bridge', aliases: ['agy', 'kiro', 'claude', 'codex'] },
             run: () => void openControlPanel(),
           },
         ],

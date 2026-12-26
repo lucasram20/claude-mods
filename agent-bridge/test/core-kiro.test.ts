@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
-import { createKiroProvider, parseKiroModelList, parseKiroModelMeta } from '../core/providers/kiro.ts'
+import { createKiroProvider, kiroAutopilotForMode, parseKiroModelList, parseKiroModelMeta } from '../core/providers/kiro.ts'
 import type { PermissionPrompt } from '../core/types.ts'
 
 const FAKE_KIRO = [process.execPath, join(import.meta.dirname, 'fixtures', 'fake-kiro.mjs')] as const
@@ -178,6 +178,36 @@ test('never auto-grants Kiro persistent allow_always and surfaces turn_approval 
   assert.equal(reviews[0]?.isTurnReview, true)
   assert.deepEqual(reviews[0]?.files, ['src/a.ts', 'src/b.ts', 'c:/Users/demo/c.ts'])
   assert.match(reviewed.text, /perm=accept_changes/)
+
+  // Host permission mode sets Kiro autopilot=on and never hangs on turn_approval.
+  assert.equal(kiroAutopilotForMode('host'), 'on')
+  assert.equal(kiroAutopilotForMode('full-access'), 'on')
+  assert.equal(kiroAutopilotForMode('supervised'), 'off')
+  const hostReviewed = await provider.runTurn({
+    prompt: '__TURN_REVIEW__',
+    cwd: workspaceDir,
+    permissionMode: 'host',
+    onPermission: async () => {
+      throw new Error('Non-delegated host mode should auto-approve without hanging')
+    },
+  })
+  assert.match(hostReviewed.text, /autopilot=on,perm=accept_changes/)
+})
+
+test('drops Kiro internal ContextualHookInvoked noise and deduplicates non-zero shell exit output', async (context) => {
+  const { provider, workspaceDir, signIn } = setupKiro(context)
+  await signIn()
+
+  const result = await provider.runTurn({
+    prompt: '__HOOK_AND_EXIT__',
+    cwd: workspaceDir,
+    permissionMode: 'host',
+  })
+  assert.equal(result.toolCalls.some((t) => t.id === 'hook-1'), false)
+  const failedShell = result.toolCalls.find((t) => t.id === 'shell-fail-1')
+  assert.ok(failedShell)
+  const occurrences = (failedShell.output ?? '').split('Cannot find module missing.js').length - 1
+  assert.equal(occurrences, 1, `Expected deduplicated shell output, got: ${failedShell.output}`)
 })
 
 test('drops Kiro fetch_cloud_config tool calls, handles plan_update, and decodes file:// diff URIs', async (context) => {

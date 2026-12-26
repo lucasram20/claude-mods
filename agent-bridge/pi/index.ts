@@ -18,6 +18,8 @@ import {
   runPiAntigravityLogout,
   runPiClaudeLogin,
   runPiClaudeLogout,
+  runPiCodexLogin,
+  runPiCodexLogout,
   runPiKiroLogin,
   runPiKiroLogout,
 } from './bridge-ui.ts'
@@ -44,6 +46,7 @@ import type {
 export const PI_AGY_PROVIDER = 'agy-acp'
 export const PI_KIRO_PROVIDER = 'kiro-acp'
 export const PI_CLAUDE_PROVIDER = 'claude-acp'
+export const PI_CODEX_PROVIDER = 'codex-acp'
 
 export interface PiBridgeExtensionOptions extends AgentBridgeOptions {
   openBrowser?: (url: string) => Promise<void>
@@ -54,9 +57,11 @@ export interface PiBridgeExtensionOptions extends AgentBridgeOptions {
 }
 
 interface PersistedState {
+  stateVersion?: number
   antigravity: ModelOption[]
   kiro: ModelOption[]
   claude: ModelOption[]
+  codex: ModelOption[]
   permissionMode: PermissionMode
   kiroAgent?: string
 }
@@ -126,18 +131,32 @@ function toPiModel(option: ModelOption, api: string): PiProviderModelConfig {
 }
 
 function loadState(file: string): PersistedState {
+  const fresh: PersistedState = {
+    stateVersion: 2,
+    antigravity: [],
+    kiro: [],
+    claude: [],
+    codex: [],
+    permissionMode: 'host',
+  }
   try {
-    if (!existsSync(file)) return { antigravity: [], kiro: [], claude: [], permissionMode: 'supervised' }
+    if (!existsSync(file)) return fresh
     const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<PersistedState>
+    // Migrate auto-saved legacy v1 `'supervised'` default to `'host'` so Pi uses its own permissions cleanly.
+    const rawMode = isPermissionMode(parsed.permissionMode) ? parsed.permissionMode : 'host'
+    const permissionMode: PermissionMode =
+      (parsed.stateVersion ?? 1) < 2 && rawMode === 'supervised' ? 'host' : rawMode
     return {
+      stateVersion: 2,
       antigravity: Array.isArray(parsed.antigravity) ? parsed.antigravity : [],
       kiro: Array.isArray(parsed.kiro) ? parsed.kiro : [],
       claude: Array.isArray(parsed.claude) ? parsed.claude : [],
-      permissionMode: isPermissionMode(parsed.permissionMode) ? parsed.permissionMode : 'supervised',
+      codex: Array.isArray(parsed.codex) ? parsed.codex : [],
+      permissionMode,
       ...(typeof parsed.kiroAgent === 'string' && parsed.kiroAgent ? { kiroAgent: parsed.kiroAgent } : {}),
     }
   } catch {
-    return { antigravity: [], kiro: [], claude: [], permissionMode: 'supervised' }
+    return fresh
   }
 }
 
@@ -179,7 +198,12 @@ export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {
     const state = loadState(stateFile)
 
     let currentCtx: PiExtensionContext | undefined
-    const lastStatus: { antigravity?: ProviderStatus; kiro?: ProviderStatus; claude?: ProviderStatus } = {}
+    const lastStatus: {
+      antigravity?: ProviderStatus
+      kiro?: ProviderStatus
+      claude?: ProviderStatus
+      codex?: ProviderStatus
+    } = {}
     const boundSessions = new Map<string, string>()
 
     const showDirectMessage = (text: string, details?: unknown) => {
@@ -208,7 +232,13 @@ export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {
       }
 
       const target =
-        provider === 'antigravity' ? bridge.antigravity : provider === 'kiro' ? bridge.kiro : bridge.claude
+        provider === 'antigravity'
+          ? bridge.antigravity
+          : provider === 'kiro'
+            ? bridge.kiro
+            : provider === 'claude'
+              ? bridge.claude
+              : bridge.codex
       const sessionKey = `${options?.sessionId ?? 'default'}:${provider}`
       const existingSessionId = boundSessions.get(sessionKey)
       const turnCwd = currentCtx?.cwd || process.cwd()
@@ -447,7 +477,58 @@ export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {
       })
     }
 
-    const refreshCatalog = async (providers: readonly ProviderId[] = ['antigravity', 'kiro', 'claude']) => {
+    const registerCodexProvider = () => {
+      const models = state.codex.map((m) => toPiModel(m, PI_CODEX_PROVIDER))
+      pi.registerProvider(PI_CODEX_PROVIDER, {
+        name: 'Codex (App Server)',
+        baseUrl: 'cli://codex',
+        apiKey: 'codex-cli',
+        api: PI_CODEX_PROVIDER,
+        models,
+        refreshModels: async () => {
+          const status = await bridge.codex.status()
+          lastStatus.codex = status
+          state.codex = status.signedIn && status.models ? [...status.models] : []
+          saveState(stateFile, state)
+          return state.codex.map((m) => toPiModel(m, PI_CODEX_PROVIDER))
+        },
+        streamSimple: (model, context, options) => runAcpStream('codex', model, context, options),
+        oauth: {
+          name: 'Codex CLI (Installed Login / codex-shim)',
+          isSubscription: true,
+          async login(callbacks) {
+            const status = await bridge.codex.status()
+            if (!status.installed) throw new Error(status.issue ?? 'codex CLI is not installed.')
+            if (!status.signedIn) {
+              const flow = await bridge.codex.loginStart()
+              if (flow.url && flow.userCode) {
+                callbacks.onDeviceCode({
+                  verificationUri: flow.url,
+                  userCode: flow.userCode,
+                  instructions: flow.instructions,
+                })
+              } else if (flow.url) {
+                callbacks.onAuth({ url: flow.url, instructions: flow.instructions })
+              }
+              const result = await flow.wait
+              if (!result.ok) throw new Error(result.error ?? 'Codex sign-in failed.')
+            }
+            await refreshCatalog(['codex'])
+            return {
+              refresh: 'codex-app-server',
+              access: 'codex-app-server',
+              expires: Number.MAX_SAFE_INTEGER,
+            }
+          },
+          async refreshToken(credentials) {
+            return credentials
+          },
+          getApiKey: () => 'codex-cli',
+        },
+      })
+    }
+
+    const refreshCatalog = async (providers: readonly ProviderId[] = ['antigravity', 'kiro', 'claude', 'codex']) => {
       await Promise.all(
         providers.map(async (provider) => {
           if (provider === 'antigravity') {
@@ -460,11 +541,16 @@ export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {
             lastStatus.kiro = status
             state.kiro = status.signedIn && status.models ? [...status.models] : []
             registerKiroProvider()
-          } else {
+          } else if (provider === 'claude') {
             const status = await bridge.claude.status()
             lastStatus.claude = status
             state.claude = status.signedIn && status.models ? [...status.models] : []
             registerClaudeProvider()
+          } else {
+            const status = await bridge.codex.status()
+            lastStatus.codex = status
+            state.codex = status.signedIn && status.models ? [...status.models] : []
+            registerCodexProvider()
           }
         }),
       )
@@ -474,10 +560,11 @@ export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {
     // Register native Pi renderer for ACP tool calls & plans (shell cards, explored groups, diffs, todos).
     pi.registerMessageRenderer?.(PI_TOOL_BLOCK_CUSTOM_TYPE, renderPiToolBlocksMessage)
 
-    // Register all three first-class CLI model providers immediately so cached models show up in /model.
+    // Register all four first-class CLI model providers immediately so cached models show up in /model.
     registerAntigravityProvider()
     registerKiroProvider()
     registerClaudeProvider()
+    registerCodexProvider()
 
     pi.on('session_start', (event, ctx) => {
       currentCtx = ctx
@@ -566,6 +653,35 @@ export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {
       })
     }
 
+    const handleCodexLogin = (args: string, ctx: PiExtensionContext) => {
+      currentCtx = ctx
+      const deviceAuth = args.includes('--device-auth')
+      return runPiCodexLogin(
+        bridge.codex,
+        ctx,
+        showDirectMessage,
+        openUrl,
+        deviceAuth ? { deviceAuth: true } : undefined,
+        async () => {
+          await refreshCatalog(['codex'])
+          return state.codex.length
+        },
+      )
+    }
+
+    const handleCodexLogout = (ctx: PiExtensionContext) => {
+      currentCtx = ctx
+      return runPiCodexLogout(bridge.codex, ctx, showDirectMessage, () => {
+        for (const key of [...boundSessions.keys()]) {
+          if (key.endsWith(':codex')) boundSessions.delete(key)
+        }
+        state.codex = []
+        lastStatus.codex = { provider: 'codex', installed: true, signedIn: false }
+        saveState(stateFile, state)
+        registerCodexProvider()
+      })
+    }
+
     const handleControlPanel = (ctx: PiExtensionContext) => {
       currentCtx = ctx
       return openPiControlPanel(ctx, showDirectMessage, {
@@ -574,6 +690,7 @@ export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {
           const agy = lastStatus.antigravity
           const kiro = lastStatus.kiro
           const claude = lastStatus.claude
+          const codex = lastStatus.codex
           return {
             agyLine: !agy?.installed
               ? 'not installed'
@@ -590,16 +707,23 @@ export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {
               : claude.signedIn
                 ? `signed in (${claude.account ?? 'claude'}) · ${state.claude.length} models`
                 : 'signed out',
+            codexLine: !codex?.installed
+              ? 'not installed'
+              : codex.signedIn
+                ? `ready (${codex.account ?? 'codex'}) · ${state.codex.length} models`
+                : 'signed out',
             agySignedIn: Boolean(agy?.signedIn),
             kiroSignedIn: Boolean(kiro?.signedIn),
             claudeSignedIn: Boolean(claude?.signedIn),
+            codexSignedIn: Boolean(codex?.signedIn),
             permissionMode: state.permissionMode,
             kiroAgent: state.kiroAgent ?? 'default',
             kiroAgents: (kiro?.agents ?? []).map((a) => a.id),
             activeSessions:
               bridge.antigravity.listSessions().length +
               bridge.kiro.listSessions().length +
-              bridge.claude.listSessions().length,
+              bridge.claude.listSessions().length +
+              bridge.codex.listSessions().length,
           }
         },
         agyLogin: () => handleAgyLogin(ctx),
@@ -608,10 +732,12 @@ export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {
         kiroLogout: () => handleKiroLogout(ctx),
         claudeLogin: () => handleClaudeLogin('', ctx),
         claudeLogout: () => handleClaudeLogout(ctx),
+        codexLogin: () => handleCodexLogin('', ctx),
+        codexLogout: () => handleCodexLogout(ctx),
         refresh: async () => {
           await refreshCatalog()
           ctx.ui.notify(
-            `Refreshed models — agy-acp: ${state.antigravity.length}, kiro-acp: ${state.kiro.length}, claude-acp: ${state.claude.length}`,
+            `Refreshed models — agy-acp: ${state.antigravity.length}, kiro-acp: ${state.kiro.length}, claude-acp: ${state.claude.length}, codex-acp: ${state.codex.length}`,
             'info',
           )
         },
@@ -628,7 +754,7 @@ export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {
         closeSessions: async () => {
           await bridge.closeAll()
           boundSessions.clear()
-          ctx.ui.notify('Closed all warm Antigravity, Kiro, and Claude Code sessions.', 'info')
+          ctx.ui.notify('Closed all warm Antigravity, Kiro, Claude Code, and Codex sessions.', 'info')
         },
       })
     }
@@ -663,23 +789,38 @@ export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {
       handler: (_args, ctx) => handleClaudeLogout(ctx),
     })
 
+    pi.registerCommand('codex-login', {
+      description: 'Check or sign in to Codex CLI (codex-shim / OpenAI) and load codex-acp models',
+      handler: (args, ctx) => handleCodexLogin(args, ctx),
+    })
+
+    pi.registerCommand('codex-logout', {
+      description: 'Disconnect Codex CLI account (`codex logout`) and unload codex-acp models',
+      handler: (_args, ctx) => handleCodexLogout(ctx),
+    })
+
     pi.registerCommand('agent-bridge', {
-      description: 'Open Antigravity, Kiro & Claude Code control panel (sign-in, models, permissions)',
+      description: 'Open Antigravity, Kiro, Claude Code & Codex control panel (sign-in, models, permissions)',
       handler: (_args, ctx) => handleControlPanel(ctx),
     })
 
     pi.registerCommand('agy', {
-      description: 'Open Agent Bridge control panel for Antigravity, Kiro & Claude Code',
+      description: 'Open Agent Bridge control panel for Antigravity, Kiro, Claude Code & Codex',
       handler: (_args, ctx) => handleControlPanel(ctx),
     })
 
     pi.registerCommand('kiro', {
-      description: 'Open Agent Bridge control panel for Antigravity, Kiro & Claude Code',
+      description: 'Open Agent Bridge control panel for Antigravity, Kiro, Claude Code & Codex',
       handler: (_args, ctx) => handleControlPanel(ctx),
     })
 
     pi.registerCommand('claude', {
-      description: 'Open Agent Bridge control panel for Antigravity, Kiro & Claude Code',
+      description: 'Open Agent Bridge control panel for Antigravity, Kiro, Claude Code & Codex',
+      handler: (_args, ctx) => handleControlPanel(ctx),
+    })
+
+    pi.registerCommand('codex', {
+      description: 'Open Agent Bridge control panel for Antigravity, Kiro, Claude Code & Codex',
       handler: (_args, ctx) => handleControlPanel(ctx),
     })
 

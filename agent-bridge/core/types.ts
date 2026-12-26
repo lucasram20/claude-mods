@@ -1,8 +1,9 @@
-export type ProviderId = 'antigravity' | 'kiro' | 'claude'
+export type ProviderId = 'antigravity' | 'kiro' | 'claude' | 'codex'
 
-export type PermissionMode = 'read-only' | 'supervised' | 'auto-edits' | 'full-access'
+export type PermissionMode = 'host' | 'read-only' | 'supervised' | 'auto-edits' | 'full-access'
 
 export const PERMISSION_MODES: readonly PermissionMode[] = [
+  'host',
   'read-only',
   'supervised',
   'auto-edits',
@@ -123,6 +124,12 @@ export interface TurnRequest {
   effort?: string
   agent?: string
   permissionMode?: PermissionMode
+  /**
+   * When true in `host` mode, forwards non-read permission requests to `onPermission` so hosts
+   * with a native permission engine (like OpenCode's `ctx.permission.assert`) enforce their own rules.
+   * When false/omitted in `host` mode, auto-approves one-time grants (for hosts that gate the tool/turn externally).
+   */
+  delegateHostPermissions?: boolean
   signal?: AbortSignal
   onEvent?: (event: TurnEvent) => void
   onPermission?: (prompt: PermissionPrompt) => Promise<PermissionDecision>

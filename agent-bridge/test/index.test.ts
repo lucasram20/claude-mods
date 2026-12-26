@@ -12,6 +12,7 @@ type Json = Record<string, unknown>
 const FAKE_AGY = [process.execPath, join(import.meta.dirname, 'fixtures', 'fake-agy.mjs')] as const
 const FAKE_KIRO = [process.execPath, join(import.meta.dirname, 'fixtures', 'fake-kiro.mjs')] as const
 const FAKE_CLAUDE = [process.execPath, join(import.meta.dirname, 'fixtures', 'fake-claude.mjs')] as const
+const FAKE_CODEX = [process.execPath, join(import.meta.dirname, 'fixtures', 'fake-codex.mjs')] as const
 
 const EXPECTED_TOOLS = [
   'agy_status',
@@ -27,6 +28,12 @@ const EXPECTED_TOOLS = [
   'kiro_run',
   'kiro_sessions',
   'kiro_close',
+  'codex_status',
+  'codex_login_start',
+  'codex_logout',
+  'codex_run',
+  'codex_sessions',
+  'codex_close',
 ]
 
 function openServer(context: TestContext) {
@@ -34,9 +41,11 @@ function openServer(context: TestContext) {
   const profileDir = join(root, 'agy-profile')
   const kiroStateDir = join(root, 'kiro-state')
   const claudeStateDir = join(root, 'claude-state')
+  const codexStateDir = join(root, 'codex-state')
   const workspaceDir = join(root, 'workspace')
   mkdirSync(kiroStateDir, { recursive: true })
   mkdirSync(claudeStateDir, { recursive: true })
+  mkdirSync(codexStateDir, { recursive: true })
   mkdirSync(workspaceDir, { recursive: true })
 
   const bridge = createAgentBridge({
@@ -54,6 +63,11 @@ function openServer(context: TestContext) {
     claude: {
       command: FAKE_CLAUDE,
       env: { ...process.env, FAKE_CLAUDE_STATE_DIR: claudeStateDir },
+      waits: { probe: 5_000, reply: 5_000, loginStart: 5_000, loginFinish: 5_000, prompt: 10_000 },
+    },
+    codex: {
+      command: FAKE_CODEX,
+      env: { ...process.env, FAKE_CODEX_STATE_DIR: codexStateDir },
       waits: { probe: 5_000, reply: 5_000, loginStart: 5_000, loginFinish: 5_000, prompt: 10_000 },
     },
   })
@@ -107,7 +121,7 @@ test('answers initialize with requested protocol version and unified bridge vers
   assert.deepEqual((newer.result as { serverInfo: unknown }).serverInfo, { name: 'agent-bridge', version: BRIDGE_VERSION })
 })
 
-test('lists all 13 unified Antigravity and Kiro MCP tools', async (context) => {
+test('lists all 19 unified Antigravity, Kiro and Codex MCP tools', async (context) => {
   const { ask } = openServer(context)
 
   const reply = await ask(1, 'tools/list')
@@ -119,6 +133,7 @@ test('lists all 13 unified Antigravity and Kiro MCP tools', async (context) => {
   assert.deepEqual(tools.find((t) => t.name === 'agy_login_submit')?.inputSchema.required, ['code'])
   assert.deepEqual(tools.find((t) => t.name === 'agy_run')?.inputSchema.required, ['prompt'])
   assert.deepEqual(tools.find((t) => t.name === 'kiro_run')?.inputSchema.required, ['prompt'])
+  assert.deepEqual(tools.find((t) => t.name === 'codex_run')?.inputSchema.required, ['prompt'])
 })
 
 test('supports isolated Antigravity login, warm turns, denied headless permissions, sessions, close, and logout', async (context) => {
@@ -240,6 +255,58 @@ test('supports Kiro login, claude-sonnet-5.6 effort levels, turns, sessions, clo
   assert.equal(closeAll.closedAll, true)
 
   const out = JSON.parse(toolText(await ask(103, 'tools/call', { name: 'kiro_logout', arguments: {} }))) as { ok: boolean }
+  assert.equal(out.ok, true)
+})
+
+test('supports Codex MCP tools (codex_status, login, warm host-mode turns, sessions, close, logout)', async (context) => {
+  const { ask, workspaceDir } = openServer(context)
+
+  const start = JSON.parse(
+    toolText(await ask(1, 'tools/call', { name: 'codex_login_start', arguments: { deviceAuth: true } })),
+  ) as { url?: string; userCode?: string }
+  assert.equal(start.url, 'https://auth.openai.com/device')
+  assert.equal(start.userCode, 'CODEX-1234')
+
+  let signedIn = false
+  for (let i = 0; i < 40; i += 1) {
+    const status = JSON.parse(toolText(await ask(10 + i, 'tools/call', { name: 'codex_status', arguments: {} }))) as {
+      signedIn: boolean
+    }
+    if (status.signedIn) {
+      signedIn = true
+      break
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25))
+  }
+  assert.equal(signedIn, true)
+
+  // Default permissionMode in MCP is `host` (non-blocking).
+  const turn = JSON.parse(
+    toolText(
+      await ask(100, 'tools/call', {
+        name: 'codex_run',
+        arguments: {
+          prompt: 'Inspect repo via Codex',
+          cwd: workspaceDir,
+          model: 'gpt-6-luna',
+          effort: 'xhigh',
+        },
+      }),
+    ),
+  ) as { sessionId: string; text: string }
+  assert.match(turn.text, /model=gpt-6-luna,effort=xhigh,policy=never/)
+
+  const sessions = JSON.parse(toolText(await ask(101, 'tools/call', { name: 'codex_sessions', arguments: {} }))) as {
+    sessions: { sessionId: string }[]
+  }
+  assert.equal(sessions.sessions.length, 1)
+
+  const closed = JSON.parse(
+    toolText(await ask(102, 'tools/call', { name: 'codex_close', arguments: { sessionId: turn.sessionId } })),
+  ) as { closed: boolean }
+  assert.equal(closed.closed, true)
+
+  const out = JSON.parse(toolText(await ask(103, 'tools/call', { name: 'codex_logout', arguments: {} }))) as { ok: boolean }
   assert.equal(out.ok, true)
 })
 

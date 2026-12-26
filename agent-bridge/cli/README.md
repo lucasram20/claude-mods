@@ -3,9 +3,10 @@
 [![Release / agent-bridge CLI](https://github.com/lucasram20/claude-mods/actions/workflows/release-agent-bridge-cli.yml/badge.svg)](https://github.com/lucasram20/claude-mods/actions/workflows/release-agent-bridge-cli.yml)
 [![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Linux-2563EB)](#quick-install--update)
 
-Interactive **TypeScript + Ink** installer & updater CLI for the unified **Agent Bridge** — installs, updates, and manages **Google Antigravity (isolated ACP)**, **Kiro (ACP v3)**, and **Claude Code (`stream-json`)** as native model providers in **OpenCode** and **Pi**, plus bundles the unified **Claude Code MCP plugin** (`claude/`, `.claude-plugin/`, `commands/`).
+Interactive **TypeScript + Ink** installer & updater CLI for the unified **Agent Bridge** — installs, updates, and manages **Google Antigravity (isolated ACP)**, **Kiro (ACP v3)**, **Claude Code (`stream-json`)**, and **Codex (`codex app-server`)** across **OpenCode**, **Pi**, **Codex** (via [`codex-shim`](https://github.com/sybil-solutions/codex-shim)), and the unified **Claude Code MCP plugin** (`claude/`, `.claude-plugin/`, `hooks/`).
 
-> **Scope:** Installs and updates **only** Agent Bridge (`agy-acp`, `kiro-acp`, `claude-acp`, and the Claude Code MCP runtime under `~/.agent-bridge/runtime`). `statusline`, `better-diff`, and `~/.claude/settings.json` are never touched.
+> **Scope:** Installs and updates **only** Agent Bridge (`agy-acp`, `kiro-acp`, `claude-acp`, `codex-acp`, plus `codex-shim` integration when `codex` CLI is installed). `statusline`, `better-diff`, `~/.claude/settings.json`, and your existing `larp` / `codex_shim` models are never removed.
+> **Codex note:** Using Antigravity and Kiro ACP models inside Codex requires [`codex-shim`](https://github.com/sybil-solutions/codex-shim). The installer automatically detects whether `codex` CLI is installed — if `codex` is present, it sets up `codex-shim` and merges `agy-acp-*` / `kiro-acp-*` models safely; if `codex` is not installed, it skips Codex & `codex-shim` completely.
 
 ## Quick Install & Update
 
@@ -43,11 +44,12 @@ Every platform installer script shows live step-by-step progress (`[1/4]`–`[4/
 
 | Command | Description |
 | --- | --- |
-| `agent-bridge` | Launch the interactive Ink TUI with live step-by-step environment checks, install/update wizard, isolated Antigravity sign-in, Kiro sign-in, disconnect, and uninstall |
-| `agent-bridge --install [all\|opencode\|pi]` | Non-interactive install: auto-discovered OpenCode plugin (`~/.config/opencode/plugins/agent-bridge/`, safe alongside Larp/external `opencode.json` writers) & Pi settings backup/patch |
-| `agent-bridge --update [--force]` | Detects installed OpenCode / Pi plugin(s) and updates only if a newer version is available (skips if already up to date) |
-| `agent-bridge --uninstall [all\|opencode\|pi]` | Removes only Agent Bridge entries from OpenCode / Pi configs |
-| `agent-bridge --status [--json]` | Prints detected OpenCode, Pi, Antigravity, Kiro & Claude Code status and installed version |
+| `agent-bridge` | Launch the interactive Ink TUI with live step-by-step environment checks, install/update wizard, isolated Antigravity / Kiro / Claude / Codex sign-in, disconnect, and uninstall |
+| `agent-bridge --install [all\|opencode\|pi\|codex]` | Non-interactive install: auto-discovered OpenCode plugin (`~/.config/opencode/plugins/agent-bridge/`), Pi settings backup/patch, and Codex `codex-shim` setup (auto-skipped if `codex` is not installed) |
+| `agent-bridge --update [--force]` | Detects installed OpenCode / Pi / Codex integration(s) and updates only if a newer version is available (skips if already up to date) |
+| `agent-bridge --uninstall [all\|opencode\|pi\|codex]` | Removes only Agent Bridge entries from OpenCode / Pi / Codex configs (preserves `larp` / `codex_shim`) |
+| `agent-bridge --codex-bridge [start\|stop\|status\|serve]` | Starts, stops, checks, or runs in the foreground the local loopback ACP bridge (`127.0.0.1:18765/v1`) for `codex-shim` |
+| `agent-bridge --status [--json]` | Prints detected OpenCode, Pi, Codex (`codex-shim`), Antigravity, Kiro & Claude Code status and installed version |
 | `agent-bridge --version` | Prints installed CLI version |
 
 ### Environment Variables (Bootstrap Scripts)

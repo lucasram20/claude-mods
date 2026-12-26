@@ -36,7 +36,7 @@ export interface RawPermissionRequest {
 
 const RAW_INPUT_PATH_KEYS = ['path', 'filePath', 'file_path', 'targetFile', 'TargetFile'] as const
 const MAX_CHANGED_PATHS = 256
-const READ_KINDS = new Set(['read', 'search', 'list', 'fetch'])
+const READ_KINDS = new Set(['read', 'search', 'list', 'fetch', 'think'])
 const MUTATION_KINDS = new Set(['edit', 'delete', 'move', 'write'])
 const SECURITY_WARNING_META_KEY = 'agy.security.warning'
 
@@ -119,9 +119,35 @@ export function extractToolPaths(toolCall: RawPermissionRequest['toolCall']): re
     for (const entry of toolCall.content) {
       const record = asRecord(entry)
       if (record?.type === 'diff') {
-        const path = checkablePath(record.path)
-        if (path) paths.add(path)
-        else sawUncheckable = true
+        if (Array.isArray(record.changes)) {
+          if (record.path !== undefined && record.path !== null) {
+            const path = checkablePath(record.path)
+            if (path) paths.add(path)
+            else sawUncheckable = true
+          }
+          for (const rawChange of record.changes) {
+            const change = asRecord(rawChange)
+            const op = change?.operation
+            if (op === 'move') {
+              const oldP = checkablePath(change?.oldPath)
+              const newP = checkablePath(change?.path)
+              if (oldP) paths.add(oldP)
+              else sawUncheckable = true
+              if (newP) paths.add(newP)
+              else sawUncheckable = true
+            } else if (op === 'add' || op === 'delete' || op === 'modify' || op === 'copy') {
+              const p = checkablePath(change?.path)
+              if (p) paths.add(p)
+              else sawUncheckable = true
+            } else {
+              sawUncheckable = true
+            }
+          }
+        } else {
+          const path = checkablePath(record.path)
+          if (path) paths.add(path)
+          else sawUncheckable = true
+        }
       }
     }
   }
@@ -249,27 +275,55 @@ export interface PolicyEvaluationInput {
   prompt: PermissionPrompt
   raw: RawPermissionRequest
   sessionApproved: boolean
+  /** When true in `host` mode, delegates non-read checks to the host's native permission handler. */
+  delegateHostPermissions?: boolean
 }
 
 /**
  * Decides whether a permission request should be auto-allowed, denied, or shown to the user.
- * Follows T3 Code's safeguards:
- * - Antigravity `interaction_` questions and Kiro end-of-turn reviews always prompt the user.
- * - Workspace reads stay inside `cwd`; unknown/escaping paths are never auto-approved.
+ * Follows T3 Code's safeguards (`packages/provider-acp/src/server/clientPolicy.ts`):
+ * - Antigravity `interaction_` / Codex user-input questions always prompt the user.
+ * - Workspace reads stay inside `cwd`; unknown/escaping paths are never auto-approved in restricted modes.
+ * - `host` mode follows the calling coding agent's own permissions (delegating to `onPermission`
+ *   when `delegateHostPermissions` is true, or auto-approving one-time grants otherwise).
  * - Kiro auto-approvals never pick `allow_always` because it persists outside the session.
  */
 export function evaluatePermissionPolicy(input: PolicyEvaluationInput): PermissionDisposition {
-  const { mode, cwd, prompt, raw, sessionApproved } = input
+  const { mode, cwd, prompt, raw, sessionApproved, delegateHostPermissions } = input
 
   if (prompt.isUserQuestion) return 'ask'
-  if (prompt.isTurnReview) return mode === 'full-access' ? 'allow' : 'ask'
+
+  const ensureKiroOnce = (disposition: PermissionDisposition): PermissionDisposition => {
+    if (disposition === 'allow' && prompt.provider === 'kiro') {
+      const hasOnce = prompt.options.some((option) => option.kind === 'allow_once')
+      if (!hasOnce) return 'ask'
+    }
+    return disposition
+  }
+
+  if (prompt.isTurnReview) {
+    if (mode === 'read-only') return 'deny'
+    if (mode === 'full-access') return ensureKiroOnce('allow')
+    if (mode === 'host') return ensureKiroOnce(delegateHostPermissions ? 'ask' : 'allow')
+    if (mode === 'auto-edits') {
+      const files = prompt.files ?? []
+      const inWorkspace = files.length > 0 && files.every((target) => isPathWithinWorkspace(target, cwd))
+      return ensureKiroOnce(inWorkspace ? 'allow' : 'ask')
+    }
+    return 'ask'
+  }
 
   const paths = extractToolPaths(raw.toolCall)
   const pathsStayInsideWorkspace =
     paths !== 'unknown' && (paths.length === 0 || paths.every((target) => isPathWithinWorkspace(target, cwd)))
 
   if (READ_KINDS.has(prompt.kind)) {
-    return pathsStayInsideWorkspace ? 'allow' : mode === 'read-only' ? 'deny' : 'ask'
+    if (pathsStayInsideWorkspace) return ensureKiroOnce('allow')
+    if (mode === 'read-only') return 'deny'
+    if (mode === 'full-access' || (mode === 'host' && !delegateHostPermissions)) {
+      return ensureKiroOnce('allow')
+    }
+    return 'ask'
   }
 
   let disposition: PermissionDisposition
@@ -279,6 +333,9 @@ export function evaluatePermissionPolicy(input: PolicyEvaluationInput): Permissi
       break
     case 'full-access':
       disposition = 'allow'
+      break
+    case 'host':
+      disposition = delegateHostPermissions ? 'ask' : 'allow'
       break
     case 'auto-edits':
       disposition = MUTATION_KINDS.has(prompt.kind) && paths !== 'unknown' && paths.length > 0 && pathsStayInsideWorkspace
@@ -293,12 +350,7 @@ export function evaluatePermissionPolicy(input: PolicyEvaluationInput): Permissi
   }
 
   // Kiro's `allow_always` saves a consent rule outside this session; downgrade to ask if no one-time option exists.
-  if (disposition === 'allow' && prompt.provider === 'kiro') {
-    const hasOnce = prompt.options.some((option) => option.kind === 'allow_once')
-    if (!hasOnce) return 'ask'
-  }
-
-  return disposition
+  return ensureKiroOnce(disposition)
 }
 
 export function pickPermissionDecision(

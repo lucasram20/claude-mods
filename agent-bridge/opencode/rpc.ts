@@ -85,6 +85,28 @@ export const AgentBridgeRpc = Rpc.define({
       input: emptyObj,
       output: openObj,
     },
+    codexLoginStart: {
+      input: {
+        type: 'object',
+        properties: {
+          deviceAuth: { type: 'boolean' },
+        },
+        additionalProperties: false,
+      },
+      output: openObj,
+    },
+    codexLoginWait: {
+      input: emptyObj,
+      output: openObj,
+    },
+    codexLoginCancel: {
+      input: emptyObj,
+      output: openObj,
+    },
+    codexLogout: {
+      input: emptyObj,
+      output: openObj,
+    },
     setMode: {
       input: {
         type: 'object',
@@ -106,7 +128,7 @@ export const AgentBridgeRpc = Rpc.define({
     closeSessions: {
       input: {
         type: 'object',
-        properties: { provider: { type: 'string', enum: ['antigravity', 'kiro', 'claude', 'all'] } },
+        properties: { provider: { type: 'string', enum: ['antigravity', 'kiro', 'claude', 'codex', 'all'] } },
         additionalProperties: false,
       },
       output: openObj,

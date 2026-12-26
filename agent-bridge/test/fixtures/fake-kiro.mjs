@@ -230,6 +230,45 @@ const handlePrompt = async (request) => {
         content: [{ type: 'diff', path: 'file:///c%3A/Users/demo/fetch-opgg.ts', oldText: 'a', newText: 'b' }],
       },
     })
+  } else if (text.includes('__HOOK_AND_EXIT__')) {
+    sendNotification('session/update', {
+      sessionId,
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'hook-1',
+        title: 'ContextualHookInvoked',
+        kind: 'other',
+        status: 'completed',
+        rawInput: { file: 'orca-agent-status.json' },
+      },
+    })
+    sendNotification('session/update', {
+      sessionId,
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'shell-fail-1',
+        title: 'Run failing command',
+        kind: 'execute',
+        status: 'in_progress',
+        rawInput: { command: 'node missing.js' },
+      },
+    })
+    sendNotification('session/update', {
+      sessionId,
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'shell-fail-1',
+        status: 'failed',
+        content: [{ type: 'content', content: { type: 'text', text: 'Cannot find module missing.js' } }],
+        rawOutput: {
+          items: [
+            {
+              Text: 'Stdout:\nCannot find module missing.js\n\nExit Code: 1',
+            },
+          ],
+        },
+      },
+    })
   } else if (text.includes('__TURN_REVIEW__')) {
     const res = await askClient('session/request_permission', {
       sessionId,

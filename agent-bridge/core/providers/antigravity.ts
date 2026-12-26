@@ -56,7 +56,7 @@ const DEFAULT_WAITS = {
   reply: 30_000,
   link: 30_000,
   signIn: 300_000,
-  prompt: 600_000,
+  prompt: 1_800_000,
   idle: 15 * 60_000,
 }
 
@@ -326,6 +326,19 @@ export function createAntigravityProvider(options: AntigravityProviderOptions = 
     } else if (!session.effort && typeof thinkingOption?.currentValue === 'string') {
       session.effort = thinkingOption.currentValue
     }
+
+    // Match T3 Code's `antigravityPermissionMode`: try setting native ACP session mode, ignoring rejection
+    // (older `agy` builds reject `yolo`/`auto_edit` and stay in `default` where our live policy answers).
+    const desiredMode = request.permissionMode ?? session.permissionMode
+    const agyModeId =
+      desiredMode === 'full-access' || desiredMode === 'host'
+        ? 'yolo'
+        : desiredMode === 'auto-edits'
+          ? 'auto_edit'
+          : 'default'
+    await session.client
+      .request('session/set_mode', { sessionId: session.nativeSessionId, modeId: agyModeId }, Math.min(5_000, waits.reply))
+      .catch(() => undefined)
   }
 
   const pool = createSessionPool({

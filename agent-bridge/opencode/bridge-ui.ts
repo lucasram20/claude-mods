@@ -39,11 +39,38 @@ const SESSION_APPROVE_PREFIX = 'session::'
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
 /**
+ * Maps ACP permission kinds onto OpenCode's native permission action names so OpenCode's own
+ * Build / Plan / custom `opencode.json` rules apply automatically to Antigravity, Kiro, Claude, and Codex.
+ */
+export function mapOpenCodePermissionAction(prompt: PermissionPrompt): string {
+  if (prompt.isTurnReview) return 'edit'
+  switch (prompt.kind.toLowerCase()) {
+    case 'edit':
+    case 'write':
+    case 'delete':
+    case 'move':
+      return 'edit'
+    case 'execute':
+      return 'bash'
+    case 'read':
+    case 'search':
+    case 'list':
+    case 'think':
+      return 'read'
+    case 'fetch':
+      return 'webfetch'
+    default:
+      return `${prompt.provider}.${prompt.kind}`
+  }
+}
+
+/**
  * Bridges an ACP `session/request_permission` prompt to OpenCode:
- * - Standard tool approvals inside an LLM tool call try OpenCode's native `ctx.permission.assert`,
- *   so the user's own OpenCode allow/ask/deny rules apply automatically.
- * - Antigravity `interaction_` questions, Kiro `turn_approval` file reviews, Kiro persistent-only
- *   grants, and direct slash commands use an interactive OpenCode choice form.
+ * - Tool approvals AND Kiro `turn_approval` reviews route through OpenCode's native
+ *   `ctx.permission.assert`, so the user's own OpenCode allow/ask/deny rules apply directly
+ *   (and never stall mid-turn on an invisible `session.form` during streaming).
+ * - Antigravity/Codex user questions and Kiro persistent-only (`allow_always`) grants fall back
+ *   to an interactive OpenCode choice form.
  */
 export function createOpenCodePermissionHandler(
   host: OpenCodePermissionBridgeHost,
@@ -57,7 +84,6 @@ export function createOpenCodePermissionHandler(
     const canUseNativeAssert =
       Boolean(host.assertPermission) &&
       !prompt.isUserQuestion &&
-      !prompt.isTurnReview &&
       (prompt.provider !== 'kiro' || prompt.options.some((opt) => opt.kind === 'allow_once'))
 
     if (canUseNativeAssert && host.assertPermission) {
@@ -67,12 +93,13 @@ export function createOpenCodePermissionHandler(
           : [prompt.command ?? prompt.detail ?? prompt.title]
       try {
         await host.assertPermission({
-          action: `${prompt.provider}.${prompt.kind}`,
+          action: mapOpenCodePermissionAction(prompt),
           resources,
           metadata: {
             provider: prompt.provider,
             sessionId: prompt.sessionId,
             title: prompt.title,
+            ...(prompt.isTurnReview ? { turnReview: true } : {}),
             ...(prompt.detail ? { detail: prompt.detail } : {}),
             ...(prompt.command ? { command: prompt.command } : {}),
           },
@@ -101,7 +128,13 @@ export function createOpenCodePermissionHandler(
     if (choices.length === 0) return { outcome: 'cancelled' }
 
     const providerLabel =
-      prompt.provider === 'antigravity' ? 'Antigravity' : prompt.provider === 'kiro' ? 'Kiro' : 'Claude Code'
+      prompt.provider === 'antigravity'
+        ? 'Antigravity'
+        : prompt.provider === 'kiro'
+          ? 'Kiro'
+          : prompt.provider === 'claude'
+            ? 'Claude Code'
+            : 'Codex'
     const formID = await host.createChoiceForm({
       title: `${providerLabel}: ${prompt.title}`,
       description: prompt.detail ?? prompt.title,

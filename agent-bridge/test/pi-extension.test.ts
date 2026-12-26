@@ -1,9 +1,15 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
-import { createPiExtension, PI_AGY_PROVIDER, PI_CLAUDE_PROVIDER, PI_KIRO_PROVIDER } from '../pi/index.ts'
+import {
+  createPiExtension,
+  PI_AGY_PROVIDER,
+  PI_CLAUDE_PROVIDER,
+  PI_CODEX_PROVIDER,
+  PI_KIRO_PROVIDER,
+} from '../pi/index.ts'
 import { extractLatestPiUserInput } from '../pi/stream.ts'
 import {
   buildPiToolBlockPayload,
@@ -24,17 +30,23 @@ import type {
 const FAKE_AGY = [process.execPath, join(import.meta.dirname, 'fixtures', 'fake-agy.mjs')] as const
 const FAKE_KIRO = [process.execPath, join(import.meta.dirname, 'fixtures', 'fake-kiro.mjs')] as const
 const FAKE_CLAUDE = [process.execPath, join(import.meta.dirname, 'fixtures', 'fake-claude.mjs')] as const
+const FAKE_CODEX = [process.execPath, join(import.meta.dirname, 'fixtures', 'fake-codex.mjs')] as const
 
-function setupPi(context: TestContext) {
+function setupPi(context: TestContext, opts: { initialState?: Record<string, unknown> } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'agent-bridge-pi-'))
   const profileDir = join(root, 'agy-profile')
   const kiroStateDir = join(root, 'kiro-state')
   const claudeStateDir = join(root, 'claude-state')
+  const codexStateDir = join(root, 'codex-state')
   const workspaceDir = join(root, 'workspace')
   const stateFile = join(root, 'pi-state.json')
   mkdirSync(kiroStateDir, { recursive: true })
   mkdirSync(claudeStateDir, { recursive: true })
+  mkdirSync(codexStateDir, { recursive: true })
   mkdirSync(workspaceDir, { recursive: true })
+  if (opts.initialState) {
+    writeFileSync(stateFile, JSON.stringify(opts.initialState, null, 2), 'utf8')
+  }
 
   const providers = new Map<string, PiProviderConfig>()
   const commands = new Map<string, PiCommandOptions>()
@@ -86,6 +98,11 @@ function setupPi(context: TestContext) {
       env: { ...process.env, FAKE_CLAUDE_STATE_DIR: claudeStateDir },
       waits: { probe: 5_000, reply: 5_000, loginStart: 5_000, loginFinish: 5_000, prompt: 10_000 },
     },
+    codex: {
+      command: FAKE_CODEX,
+      env: { ...process.env, FAKE_CODEX_STATE_DIR: codexStateDir },
+      waits: { probe: 5_000, reply: 5_000, loginStart: 5_000, loginFinish: 5_000, prompt: 10_000 },
+    },
     openBrowser: async () => undefined,
   })
   register(api)
@@ -114,6 +131,7 @@ function setupPi(context: TestContext) {
   })
 
   return {
+    stateFile,
     providers,
     commands,
     renderers,
@@ -132,10 +150,13 @@ function setupPi(context: TestContext) {
   }
 }
 
-test('Pi extension registers agy-acp, kiro-acp and claude-acp as first-class model providers and native UI commands', (context) => {
+test('Pi extension registers agy-acp, kiro-acp, claude-acp and codex-acp as first-class model providers and native UI commands', (context) => {
   const { providers, commands } = setupPi(context)
 
-  assert.deepEqual([...providers.keys()].sort(), [PI_AGY_PROVIDER, PI_CLAUDE_PROVIDER, PI_KIRO_PROVIDER])
+  assert.deepEqual(
+    [...providers.keys()].sort(),
+    [PI_AGY_PROVIDER, PI_CLAUDE_PROVIDER, PI_CODEX_PROVIDER, PI_KIRO_PROVIDER],
+  )
   assert.deepEqual([...commands.keys()].sort(), [
     'agent-bridge',
     'agy',
@@ -144,10 +165,24 @@ test('Pi extension registers agy-acp, kiro-acp and claude-acp as first-class mod
     'claude',
     'claude-login',
     'claude-logout',
+    'codex',
+    'codex-login',
+    'codex-logout',
     'kiro',
     'kiro-login',
     'kiro-logout',
   ])
+})
+
+test('Pi migrates legacy auto-saved supervised permissionMode to host mode (stateVersion 2)', async (context) => {
+  const { stateFile, commands, makeCtx } = setupPi(context, {
+    initialState: { antigravity: [], kiro: [], claude: [], permissionMode: 'supervised' },
+  })
+  const ctx = makeCtx(true)
+  await commands.get('agy-login')!.handler('', ctx)
+  const migrated = JSON.parse(readFileSync(stateFile, 'utf8')) as { stateVersion?: number; permissionMode: string }
+  assert.equal(migrated.stateVersion, 2)
+  assert.equal(migrated.permissionMode, 'host')
 })
 
 test('Pi /agy-login, /kiro-login and /claude-login populate /model catalogs and stream turns natively via streamSimple', async (context) => {
@@ -191,7 +226,7 @@ test('Pi /agy-login, /kiro-login and /claude-login populate /model catalogs and 
   assert.equal(kiroHaiku?.thinkingLevelMap?.off, null)
   assert.equal(kiroHaiku?.contextWindow, 500_000)
 
-  // Stream an Antigravity turn through Pi's provider streamSimple with Shift+Tab reasoning effort + ctx.ui permission.
+  // Default Pi permission mode is `host` (matches Pi's own permission model — no blocking prompts mid-turn).
   let selectCalls = 0
   setSelect((_title, options) => {
     selectCalls += 1
@@ -204,7 +239,7 @@ test('Pi /agy-login, /kiro-login and /claude-login populate /model catalogs and 
     { reasoning: 'xhigh', sessionId: 'pi-s1' },
   )
   const agyFinal = await agyStream.result()
-  assert.equal(selectCalls, 1)
+  assert.equal(selectCalls, 0)
   assert.equal(agyFinal.stopReason, 'stop')
   const agyText = agyFinal.content
     .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
@@ -226,7 +261,7 @@ test('Pi /agy-login, /kiro-login and /claude-login populate /model catalogs and 
   assert.equal(agyToolDetails.tools[0]?.output, 'README lines: 42')
   assert.equal(widgets.at(-1)?.content, undefined, 'Live activity widget clears after turn finishes')
 
-  // Stream a Kiro ACP v3 turn through Pi's provider streamSimple.
+  // Stream a Kiro ACP v3 turn through Pi's provider streamSimple (host mode sets autopilot=on).
   const kiroStream = kiroProvider.streamSimple!(
     { id: 'claude-sonnet-5.5', api: PI_KIRO_PROVIDER, provider: PI_KIRO_PROVIDER },
     { messages: [{ role: 'user', content: 'Review changes' }] },
@@ -242,7 +277,7 @@ test('Pi /agy-login, /kiro-login and /claude-login populate /model catalogs and 
     .filter((b): b is { type: 'thinking'; thinking: string } => b.type === 'thinking')
     .map((b) => b.thinking)
     .join('')
-  assert.match(kiroText, /model=claude-sonnet-5\.5,effort=max,autopilot=off/)
+  assert.match(kiroText, /model=claude-sonnet-5\.5,effort=max,autopilot=on/)
   assert.equal(kiroThinking, 'Kiro thinking on claude-sonnet-5.5 (max)')
   const kiroToolMsgs = messages.filter((m) => m.message.customType === PI_TOOL_BLOCK_CUSTOM_TYPE)
   assert.equal(kiroToolMsgs.length, 2)
@@ -283,13 +318,35 @@ test('Pi /agy-login, /kiro-login and /claude-login populate /model catalogs and 
   assert.equal(claudeDetails.tools[0]?.output, 'README lines: 99')
   assert.equal(claudeDetails.todos?.[0]?.content, 'Check docs')
 
-  // Disconnect all three providers via /agy-logout, /kiro-logout, and /claude-logout.
+  // Sign in to Codex via /codex-login and stream a turn through Pi's provider streamSimple.
+  await commands.get('codex-login')!.handler('', ctx)
+  const codexProvider = providers.get(PI_CODEX_PROVIDER)!
+  assert.deepEqual(
+    codexProvider.models?.map((m) => m.id),
+    ['larp-daybreak-red', 'gpt-6-luna', 'gpt-5.3-codex-spark'],
+  )
+  const codexStream = codexProvider.streamSimple!(
+    { id: 'gpt-6-luna', api: PI_CODEX_PROVIDER, provider: PI_CODEX_PROVIDER },
+    { messages: [{ role: 'user', content: 'Check codex in Pi' }] },
+    { reasoning: 'xhigh', sessionId: 'pi-s1' },
+  )
+  const codexFinal = await codexStream.result()
+  assert.equal(codexFinal.stopReason, 'stop')
+  const codexText = codexFinal.content
+    .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+    .map((b) => b.text)
+    .join('')
+  assert.match(codexText, /model=gpt-6-luna,effort=xhigh,policy=never/)
+
+  // Disconnect all four providers via /agy-logout, /kiro-logout, /claude-logout, and /codex-logout.
   await commands.get('agy-logout')!.handler('', ctx)
   assert.equal(providers.get(PI_AGY_PROVIDER)?.models?.length, 0)
   await commands.get('kiro-logout')!.handler('', ctx)
   assert.equal(providers.get(PI_KIRO_PROVIDER)?.models?.length, 0)
   await commands.get('claude-logout')!.handler('', ctx)
   assert.equal(providers.get(PI_CLAUDE_PROVIDER)?.models?.length, 0)
+  await commands.get('codex-logout')!.handler('', ctx)
+  assert.equal(providers.get(PI_CODEX_PROVIDER)?.models?.length, 0)
 })
 
 test('Pi built-in /login oauth flow works for isolated Antigravity without storing real tokens', async (context) => {

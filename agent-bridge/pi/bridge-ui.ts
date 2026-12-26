@@ -1,6 +1,7 @@
 import { pickPermissionDecision } from '../core/permissions.ts'
 import type { AntigravityProvider } from '../core/providers/antigravity.ts'
 import type { ClaudeLoginOptions, ClaudeProvider } from '../core/providers/claude.ts'
+import type { CodexLoginOptions, CodexProvider } from '../core/providers/codex.ts'
 import type { KiroLoginOptions, KiroProvider } from '../core/providers/kiro.ts'
 import { PERMISSION_MODES, type PermissionDecision, type PermissionMode, type PermissionPrompt } from '../core/types.ts'
 import type { PiExtensionContext } from './types.ts'
@@ -35,7 +36,13 @@ export function createPiPermissionHandler(
     if (choices.length === 0) return { outcome: 'cancelled' }
 
     const providerLabel =
-      prompt.provider === 'antigravity' ? 'Antigravity' : prompt.provider === 'kiro' ? 'Kiro' : 'Claude Code'
+      prompt.provider === 'antigravity'
+        ? 'Antigravity'
+        : prompt.provider === 'kiro'
+          ? 'Kiro'
+          : prompt.provider === 'claude'
+            ? 'Claude Code'
+            : 'Codex'
     const title = prompt.detail && prompt.detail !== prompt.title
       ? `${providerLabel}: ${prompt.title}\n${prompt.detail}`
       : `${providerLabel}: ${prompt.title}`
@@ -348,14 +355,109 @@ export async function runPiClaudeLogout(
   }
 }
 
+export async function runPiCodexLogin(
+  codex: Pick<CodexProvider, 'status' | 'loginStart' | 'resetLogin'>,
+  ctx: PiExtensionContext,
+  showMessage: (text: string) => void,
+  openUrl: (url: string) => Promise<void>,
+  options?: CodexLoginOptions,
+  onSignedIn?: () => Promise<number>,
+): Promise<void> {
+  const status = await codex.status()
+  if (!status.installed) {
+    const message = `${status.issue ?? 'Codex CLI (`codex`) is not installed.'} Install it from https://developers.openai.com/codex/cli.`
+    ctx.ui.notify(message, 'error')
+    showMessage(message)
+    return
+  }
+  if (status.signedIn) {
+    const count = (await onSignedIn?.()) ?? status.models?.length ?? 0
+    const message = `Using installed codex CLI (${status.account ?? 'ready'}) — ${count} models available in /model under codex-acp.`
+    ctx.ui.notify(message, 'info')
+    showMessage(message)
+    return
+  }
+
+  ctx.ui.setStatus(STATUS_KEY, 'Codex: starting sign-in...')
+  try {
+    const flow = await codex.loginStart(options)
+    if (flow.url) await openUrl(flow.url).catch(() => undefined)
+    ctx.ui.notify(flow.instructions, 'info')
+    showMessage(flow.instructions)
+    ctx.ui.setStatus(STATUS_KEY, flow.userCode ? `Codex: enter code ${flow.userCode}` : 'Codex: waiting for browser sign-in...')
+
+    if (ctx.hasUI) {
+      const proceed = await ctx.ui.confirm(
+        'Codex CLI Sign-In',
+        `${flow.instructions}\n\nClick Confirm once you have authorized in the browser, or Cancel to abort.`,
+        { signal: ctx.signal, blockedKind: 'question' },
+      )
+      if (!proceed) {
+        await codex.resetLogin()
+        ctx.ui.notify('Codex sign-in cancelled.', 'warning')
+        showMessage('Codex sign-in was cancelled.')
+        return
+      }
+    }
+
+    const result = await flow.wait
+    if (result.ok) {
+      const count = (await onSignedIn?.()) ?? 0
+      const message = `Signed in to Codex. ${count} models are now in /model under codex-acp.`
+      ctx.ui.notify(message, 'info')
+      showMessage(message)
+    } else {
+      const message = `Codex sign-in failed: ${result.error ?? 'codex did not say why.'} Run /codex-login to try again.`
+      ctx.ui.notify(message, 'error')
+      showMessage(message)
+    }
+  } catch (error) {
+    await codex.resetLogin()
+    const message = `Codex sign-in failed: ${(error as Error).message}`
+    ctx.ui.notify(message, 'error')
+    showMessage(message)
+  } finally {
+    ctx.ui.setStatus(STATUS_KEY, undefined)
+  }
+}
+
+export async function runPiCodexLogout(
+  codex: Pick<CodexProvider, 'logout'>,
+  ctx: PiExtensionContext,
+  showMessage: (text: string) => void,
+  onSignedOut?: () => void,
+): Promise<void> {
+  if (ctx.hasUI) {
+    const confirmed = await ctx.ui.confirm(
+      'Disconnect Codex (`codex`)',
+      'Sign out of `codex` on this machine and remove codex-acp models?',
+      { signal: ctx.signal, blockedKind: 'question' },
+    )
+    if (!confirmed) return
+  }
+  const result = await codex.logout()
+  if (result.ok) {
+    onSignedOut?.()
+    const message = 'Disconnected Codex (`codex logout`) and unloaded codex-acp models.'
+    ctx.ui.notify(message, 'info')
+    showMessage(message)
+  } else {
+    const message = `Could not disconnect Codex: ${result.error ?? 'unknown error'}`
+    ctx.ui.notify(message, 'error')
+    showMessage(message)
+  }
+}
+
 export interface PiControlPanelActions {
   getSummary: () => Promise<{
     agyLine: string
     kiroLine: string
     claudeLine: string
+    codexLine: string
     agySignedIn: boolean
     kiroSignedIn: boolean
     claudeSignedIn: boolean
+    codexSignedIn: boolean
     permissionMode: PermissionMode
     kiroAgent: string
     kiroAgents: readonly string[]
@@ -367,6 +469,8 @@ export interface PiControlPanelActions {
   kiroLogout: () => Promise<void>
   claudeLogin: () => Promise<void>
   claudeLogout: () => Promise<void>
+  codexLogin: () => Promise<void>
+  codexLogout: () => Promise<void>
   refresh: () => Promise<void>
   setMode: (mode: PermissionMode) => Promise<void>
   setKiroAgent: (agent: string) => Promise<void>
@@ -383,6 +487,7 @@ export async function openPiControlPanel(
     `Antigravity (agy-acp): ${summary.agyLine}`,
     `Kiro (kiro-acp): ${summary.kiroLine}`,
     `Claude Code (claude-acp): ${summary.claudeLine}`,
+    `Codex (codex-acp): ${summary.codexLine}`,
     `Permission mode: ${summary.permissionMode} · Kiro agent: ${summary.kiroAgent} · Warm sessions: ${summary.activeSessions}`,
   ].join('\n')
 
@@ -404,7 +509,11 @@ export async function openPiControlPanel(
     ...(summary.claudeSignedIn
       ? [{ label: 'Claude Code: Disconnect account (claude auth logout)', run: () => actions.claudeLogout() }]
       : []),
-    { label: 'Refresh agy-acp, kiro-acp & claude-acp models in /model', run: () => actions.refresh() },
+    { label: `Codex: Check / Sign in (codex) — ${summary.codexLine}`, run: () => actions.codexLogin() },
+    ...(summary.codexSignedIn
+      ? [{ label: 'Codex: Disconnect account (codex logout)', run: () => actions.codexLogout() }]
+      : []),
+    { label: 'Refresh agy-acp, kiro-acp, claude-acp & codex-acp models in /model', run: () => actions.refresh() },
     {
       label: `Change permission mode (current: ${summary.permissionMode})`,
       run: async () => {
@@ -432,7 +541,7 @@ export async function openPiControlPanel(
   ]
 
   const picked = await ctx.ui.select(
-    'Agent Bridge — Antigravity, Kiro & Claude Code',
+    'Agent Bridge — Antigravity, Kiro, Claude Code & Codex',
     items.map((item) => item.label),
     {
       signal: ctx.signal,

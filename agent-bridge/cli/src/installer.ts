@@ -3,8 +3,22 @@ import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writ
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { createAgentBridge } from '../../core/bridge.ts'
+import type { ModelOption } from '../../core/types.ts'
+import {
+  buildCodexShimModelEntries,
+  hasManagedCodexMcpConfig,
+  hasManagedCodexShimModels,
+  mergeCodexShimModels,
+  patchCodexMcpConfig,
+  removeCodexShimModels,
+  unpatchCodexMcpConfig,
+} from '../../codex/models.ts'
+import { DEFAULT_CODEX_BRIDGE_HOST, DEFAULT_CODEX_BRIDGE_PORT } from '../../codex/server.ts'
 
-export type InstallTarget = 'all' | 'opencode' | 'pi'
+export type InstallTarget = 'all' | 'opencode' | 'pi' | 'codex'
+
+export const CODEX_SHIM_REPO_URL = 'https://github.com/sybil-solutions/codex-shim'
 
 export interface BinaryCheck {
   installed: boolean
@@ -45,28 +59,53 @@ export interface EnvironmentReport {
   agyBin: BinaryCheck
   kiroBin: BinaryCheck
   claudeBin: BinaryCheck
+  codexBin: BinaryCheck
+  codexShimBin: BinaryCheck
   opencodeConfig: HostConfigState
   piConfig: HostConfigState
+  codexConfig: HostConfigState
+  codexBridgeRunning: boolean
 }
 
 export interface UpdateCheckOutcome {
   status: 'not-installed' | 'up-to-date' | 'updated'
   previousVersion?: string
   currentVersion: string
-  targets: ('opencode' | 'pi')[]
+  targets: ('opencode' | 'pi' | 'codex')[]
   result?: InstallResult
+}
+
+export interface CodexInstallReport {
+  skipped?: boolean
+  reason?: string
+  configPath?: string
+  modelsJsonPath?: string
+  addedModels?: number
+  preservedModels?: number
+  shimInstalled?: boolean
+  shimGenerated?: boolean
+  bridgeStarted?: boolean
+  backupPath?: string
 }
 
 export interface InstallResult {
   runtimeDir: string
   opencode?: { configPath: string; pluginPath: string; backupPath?: string; reloaded: boolean }
   pi?: { configPath: string; packagePath: string; backupPath?: string }
+  codex?: CodexInstallReport
   warnings: string[]
 }
 
 export interface UninstallResult {
   opencode?: { configPath: string; removed: boolean; reloaded: boolean }
   pi?: { configPath: string; removed: boolean }
+  codex?: {
+    configPath: string
+    modelsJsonPath: string
+    removedMcp: boolean
+    removedModels: number
+    bridgeStopped: boolean
+  }
   runtimeRemoved: boolean
 }
 
@@ -78,6 +117,9 @@ export interface InstallerPaths {
   opencodeConfigPath: string
   opencodePluginDir: string
   piSettingsPath: string
+  codexConfigPath: string
+  codexShimModelsPath: string
+  codexBridgePidPath: string
   runtimeSourceDir?: string
 }
 
@@ -98,6 +140,10 @@ export function resolveInstallerPaths(env: NodeJS.ProcessEnv = process.env, home
     ? resolve(env.PI_CODING_AGENT_DIR.trim())
     : join(home, '.pi', 'agent')
   const piSettingsPath = join(piDir, 'settings.json')
+  const codexDir = env.CODEX_HOME?.trim() ? resolve(env.CODEX_HOME.trim()) : join(home, '.codex')
+  const codexConfigPath = join(codexDir, 'config.toml')
+  const codexShimModelsPath = join(home, '.codex-shim', 'models.json')
+  const codexBridgePidPath = join(bridgeHome, 'codex-bridge.pid')
   return {
     homeDir: home,
     bridgeHome,
@@ -106,6 +152,9 @@ export function resolveInstallerPaths(env: NodeJS.ProcessEnv = process.env, home
     opencodeConfigPath,
     opencodePluginDir,
     piSettingsPath,
+    codexConfigPath,
+    codexShimModelsPath,
+    codexBridgePidPath,
   }
 }
 
@@ -227,6 +276,7 @@ function ensureBackup(filePath: string): string | undefined {
 export function inspectHostConfigs(paths: InstallerPaths): {
   opencodeConfig: HostConfigState
   piConfig: HostConfigState
+  codexConfig: HostConfigState
 } {
   const inspectOpenCode = (): HostConfigState => {
     const pluginManifest = join(paths.opencodePluginDir, 'package.json')
@@ -283,9 +333,113 @@ export function inspectHostConfigs(paths: InstallerPaths): {
     }
   }
 
+  const inspectCodex = (): HostConfigState => {
+    const hasModels = hasManagedCodexShimModels(paths.codexShimModelsPath)
+    const hasMcp = hasManagedCodexMcpConfig(paths.codexConfigPath)
+    const configExists = existsSync(paths.codexConfigPath) || existsSync(paths.codexShimModelsPath)
+    return {
+      configPath: paths.codexShimModelsPath,
+      configExists,
+      installed: hasModels || hasMcp,
+      ...(hasModels ? { registeredPath: normalizeConfigPath(resolve(paths.codexShimModelsPath)) } : {}),
+    }
+  }
+
   return {
     opencodeConfig: inspectOpenCode(),
     piConfig: inspectPi(),
+    codexConfig: inspectCodex(),
+  }
+}
+
+export async function checkCodexBridgeHealth(
+  host = DEFAULT_CODEX_BRIDGE_HOST,
+  port = DEFAULT_CODEX_BRIDGE_PORT,
+  timeoutMs = 800,
+): Promise<boolean> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  timer.unref()
+  try {
+    const res = await fetch(`http://${host}:${port}/health`, { signal: controller.signal })
+    return res.ok
+  } catch {
+    return false
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+export async function startCodexBridgeDaemon(
+  runtimeDir: string,
+  pidPath: string,
+  host = DEFAULT_CODEX_BRIDGE_HOST,
+  port = DEFAULT_CODEX_BRIDGE_PORT,
+): Promise<boolean> {
+  if (await checkCodexBridgeHealth(host, port)) return true
+  const entry = join(runtimeDir, 'codex', 'main.ts')
+  if (!existsSync(entry)) return false
+  try {
+    const child = spawn(
+      process.execPath,
+      [entry, '--host', host, '--port', String(port), '--pid-file', pidPath],
+      {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+      },
+    )
+    child.unref()
+  } catch {
+    return false
+  }
+  const deadline = Date.now() + 3_000
+  while (Date.now() < deadline) {
+    if (await checkCodexBridgeHealth(host, port, 400)) return true
+    await new Promise((r) => setTimeout(r, 150))
+  }
+  return false
+}
+
+export function stopCodexBridgeDaemon(pidPath: string): boolean {
+  if (!existsSync(pidPath)) return false
+  try {
+    const pid = Number.parseInt(readFileSync(pidPath, 'utf8').trim(), 10)
+    rmSync(pidPath, { force: true })
+    if (Number.isInteger(pid) && pid > 0) {
+      try {
+        process.kill(pid)
+        return true
+      } catch {
+        return false
+      }
+    }
+  } catch {
+    // Ignore stale PID file.
+  }
+  return false
+}
+
+async function ensureCodexShimInstalled(): Promise<{ installed: boolean; installedNow: boolean; error?: string }> {
+  const probe = await runCommandQuick('codex-shim', ['--help'], 4_000)
+  if (probe.ok) return { installed: true, installedNow: false }
+  const installAttempts: readonly [string, readonly string[]][] = [
+    ['uv', ['tool', 'install', '--from', `git+${CODEX_SHIM_REPO_URL}.git`, 'codex-shim']],
+    ['pip', ['install', `git+${CODEX_SHIM_REPO_URL}.git`]],
+    ['python', ['-m', 'pip', 'install', `git+${CODEX_SHIM_REPO_URL}.git`]],
+    ['python3', ['-m', 'pip', 'install', `git+${CODEX_SHIM_REPO_URL}.git`]],
+  ]
+  for (const [cmd, args] of installAttempts) {
+    const res = await runCommandQuick(cmd, args, 120_000)
+    if (res.ok) {
+      const verify = await runCommandQuick('codex-shim', ['--help'], 4_000)
+      if (verify.ok) return { installed: true, installedNow: true }
+    }
+  }
+  return {
+    installed: false,
+    installedNow: false,
+    error: `Could not auto-install codex-shim. Install Python 3.11+ and run: pip install git+${CODEX_SHIM_REPO_URL}.git`,
   }
 }
 
@@ -378,14 +532,19 @@ export async function fetchLatestReleaseVersion(timeoutMs = 5_000): Promise<Rele
 export async function inspectEnvironment(
   paths: InstallerPaths = resolveInstallerPaths(),
 ): Promise<EnvironmentReport> {
-  const [opencodeBin, piBin, agyBin, kiroBin, claudeBin] = await Promise.all([
-    probeBinary('opencode'),
-    probeBinary('pi'),
-    probeBinary('agy'),
-    probeBinary('kiro-cli'),
-    probeBinary('claude'),
-  ])
-  const { opencodeConfig, piConfig } = inspectHostConfigs(paths)
+  const [opencodeBin, piBin, agyBin, kiroBin, claudeBin, codexBin, codexShimHelp, codexBridgeRunning] =
+    await Promise.all([
+      probeBinary('opencode'),
+      probeBinary('pi'),
+      probeBinary('agy'),
+      probeBinary('kiro-cli'),
+      probeBinary('claude'),
+      probeBinary('codex'),
+      runCommandQuick('codex-shim', ['--help'], 3_000),
+      checkCodexBridgeHealth(),
+    ])
+  const codexShimBin: BinaryCheck = { installed: codexShimHelp.ok }
+  const { opencodeConfig, piConfig, codexConfig } = inspectHostConfigs(paths)
   const runtimeInstalled =
     existsSync(join(paths.runtimeDir, 'core', 'bridge.ts')) &&
     existsSync(join(paths.runtimeDir, 'opencode', 'package.json')) &&
@@ -406,13 +565,17 @@ export async function inspectEnvironment(
     agyBin,
     kiroBin,
     claudeBin,
+    codexBin,
+    codexShimBin,
     opencodeConfig,
     piConfig,
+    codexConfig,
+    codexBridgeRunning,
   }
 }
 
 /**
- * Copies Agent Bridge's unified runtime folders (`core/`, `opencode/`, `pi/`, and optional Claude Code plugin folders)
+ * Copies Agent Bridge's unified runtime folders (`core/`, `opencode/`, `pi/`, and optional Claude/Codex folders)
  * into `runtimeDir`. Statusline, better-diff, tests, and CLI files are intentionally excluded.
  */
 export function syncRuntimeFiles(sourceDir: string, runtimeDir: string, version?: string): void {
@@ -429,7 +592,7 @@ export function syncRuntimeFiles(sourceDir: string, runtimeDir: string, version?
       rmSync(dst, { recursive: true, force: true })
       cpSync(src, dst, { recursive: true })
     }
-    for (const optionalDir of ['claude', '.claude-plugin', 'hooks']) {
+    for (const optionalDir of ['claude', 'codex', '.claude-plugin', 'hooks']) {
       const src = join(resolvedSource, optionalDir)
       const dst = join(resolvedDest, optionalDir)
       if (!existsSync(src)) continue
@@ -456,7 +619,7 @@ export function installOpenCodeAutoPlugin(
   pluginDir: string,
   runtimeOpenCodeDir: string,
   opencodeConfigPath: string,
-  version = '0.1.6',
+  version = '0.1.7',
 ): { configPath: string; pluginPath: string; backupPath?: string } {
   const resolvedPluginDir = resolve(pluginDir)
   const resolvedRuntimeDir = resolve(runtimeOpenCodeDir)
@@ -609,10 +772,23 @@ export function unpatchPiSettings(settingsPath: string): { configPath: string; r
   return { configPath: settingsPath, removed: true }
 }
 
+export interface InstallAgentBridgeOptions {
+  reloadOpenCode?: boolean
+  version?: string
+  /** Test/override hook for Codex CLI detection (`codex --version`). */
+  codexInstalledOverride?: boolean
+  /** Skips spawning external `codex-shim`, model probes, and background daemons (used in unit tests). */
+  skipExternalTools?: boolean
+  /** Pre-fetched Antigravity models to register in `~/.codex-shim/models.json`. */
+  antigravityModels?: readonly ModelOption[]
+  /** Pre-fetched Kiro models to register in `~/.codex-shim/models.json`. */
+  kiroModels?: readonly ModelOption[]
+}
+
 export async function installAgentBridge(
   target: InstallTarget,
   paths: InstallerPaths = resolveInstallerPaths(),
-  options: { reloadOpenCode?: boolean; version?: string } = {},
+  options: InstallAgentBridgeOptions = {},
 ): Promise<InstallResult> {
   const sourceDir = paths.runtimeSourceDir ?? resolveRuntimeSourceDir()
   syncRuntimeFiles(sourceDir, paths.runtimeDir, options.version)
@@ -623,6 +799,7 @@ export async function installAgentBridge(
   const warnings: string[] = []
   let opencode: InstallResult['opencode']
   let pi: InstallResult['pi']
+  let codex: InstallResult['codex']
 
   if (target === 'all' || target === 'opencode') {
     const installed = installOpenCodeAutoPlugin(
@@ -646,10 +823,94 @@ export async function installAgentBridge(
     pi = patchPiSettings(paths.piSettingsPath, join(paths.runtimeDir, 'pi'))
   }
 
+  if (target === 'all' || target === 'codex') {
+    const codexDetected = options.codexInstalledOverride ?? (await probeBinary('codex')).installed
+    if (!codexDetected) {
+      codex = {
+        skipped: true,
+        reason: 'Codex CLI (`codex`) was not detected on PATH — skipped Codex & codex-shim setup.',
+      }
+    } else {
+      let shimInstalled = false
+      if (!options.skipExternalTools) {
+        const shim = await ensureCodexShimInstalled()
+        shimInstalled = shim.installed
+        if (!shim.installed && shim.error) {
+          warnings.push(shim.error)
+        }
+      }
+
+      let agyModels = options.antigravityModels
+      let kiroModels = options.kiroModels
+      if (!options.skipExternalTools && (!agyModels || !kiroModels)) {
+        const probeBridge = createAgentBridge({
+          antigravity: { profileDir: paths.antigravityProfileDir },
+        })
+        try {
+          const [agyStatus, kiroStatus] = await Promise.all([
+            agyModels ? Promise.resolve(undefined) : probeBridge.antigravity.status().catch(() => undefined),
+            kiroModels ? Promise.resolve(undefined) : probeBridge.kiro.status().catch(() => undefined),
+          ])
+          if (!agyModels && agyStatus?.signedIn && agyStatus.models) agyModels = agyStatus.models
+          if (!kiroModels && kiroStatus?.signedIn && kiroStatus.models) kiroModels = kiroStatus.models
+        } finally {
+          await probeBridge.closeAll().catch(() => undefined)
+        }
+      }
+
+      const entries = buildCodexShimModelEntries({
+        antigravityModels: agyModels,
+        kiroModels,
+      })
+      const merged = mergeCodexShimModels(paths.codexShimModelsPath, entries)
+      const mcp = patchCodexMcpConfig(paths.codexConfigPath, join(paths.runtimeDir, 'claude', 'main.ts'))
+
+      let shimGenerated = false
+      let bridgeStarted = false
+      if (!options.skipExternalTools) {
+        if (shimInstalled) {
+          const existingToml = existsSync(paths.codexConfigPath) ? readFileSync(paths.codexConfigPath, 'utf8') : ''
+          const alreadyConfiguredShim =
+            existingToml.includes('# >>> codex-shim managed >>>') || existingToml.includes('[model_providers.codex_shim]')
+          const genRes = await runCommandQuick(
+            'codex-shim',
+            [alreadyConfiguredShim ? 'generate' : 'enable'],
+            20_000,
+          )
+          shimGenerated = genRes.ok
+          if (!genRes.ok) {
+            warnings.push(
+              `codex-shim ${alreadyConfiguredShim ? 'generate' : 'enable'} did not finish cleanly — run \`codex-shim generate\` manually after starting codex-shim.`,
+            )
+          }
+        }
+        bridgeStarted = await startCodexBridgeDaemon(paths.runtimeDir, paths.codexBridgePidPath)
+        if (!bridgeStarted) {
+          warnings.push(
+            'Start the Codex ACP bridge anytime with `agent-bridge --codex-bridge start` (listens on 127.0.0.1:18765).',
+          )
+        }
+      }
+
+      codex = {
+        skipped: false,
+        configPath: mcp.configPath,
+        modelsJsonPath: merged.modelsJsonPath,
+        addedModels: merged.addedCount,
+        preservedModels: merged.preservedCount,
+        shimInstalled,
+        shimGenerated,
+        bridgeStarted,
+        ...(merged.backupPath ? { backupPath: merged.backupPath } : {}),
+      }
+    }
+  }
+
   return {
     runtimeDir: paths.runtimeDir,
     ...(opencode ? { opencode } : {}),
     ...(pi ? { pi } : {}),
+    ...(codex ? { codex } : {}),
     warnings,
   }
 }
@@ -661,6 +922,7 @@ export async function uninstallAgentBridge(
 ): Promise<UninstallResult> {
   let opencode: UninstallResult['opencode']
   let pi: UninstallResult['pi']
+  let codex: UninstallResult['codex']
 
   if (target === 'all' || target === 'opencode') {
     const removed = uninstallOpenCodeAutoPlugin(paths.opencodePluginDir, paths.opencodeConfigPath)
@@ -676,6 +938,19 @@ export async function uninstallAgentBridge(
     pi = unpatchPiSettings(paths.piSettingsPath)
   }
 
+  if (target === 'all' || target === 'codex') {
+    const removedMcp = unpatchCodexMcpConfig(paths.codexConfigPath).removed
+    const removedModels = removeCodexShimModels(paths.codexShimModelsPath).removedCount
+    const bridgeStopped = stopCodexBridgeDaemon(paths.codexBridgePidPath)
+    codex = {
+      configPath: paths.codexConfigPath,
+      modelsJsonPath: paths.codexShimModelsPath,
+      removedMcp,
+      removedModels,
+      bridgeStopped,
+    }
+  }
+
   let runtimeRemoved = false
   if (options.removeRuntime && target === 'all' && existsSync(paths.runtimeDir)) {
     rmSync(paths.runtimeDir, { recursive: true, force: true })
@@ -685,24 +960,26 @@ export async function uninstallAgentBridge(
   return {
     ...(opencode ? { opencode } : {}),
     ...(pi ? { pi } : {}),
+    ...(codex ? { codex } : {}),
     runtimeRemoved,
   }
 }
 
 /**
- * Detects whether OpenCode and/or Pi already have Agent Bridge configured and updates ONLY the
+ * Detects whether OpenCode, Pi, and/or Codex already have Agent Bridge configured and updates ONLY the
  * installed host(s) when `currentVersion` is newer than the installed runtime (or `force` is true).
  * Returns `up-to-date` without modifying configs when already on the latest version.
  */
 export async function updateInstalledAgentBridge(
   currentVersion: string,
   paths: InstallerPaths = resolveInstallerPaths(),
-  options: { force?: boolean; reloadOpenCode?: boolean } = {},
+  options: { force?: boolean; reloadOpenCode?: boolean; skipExternalTools?: boolean } = {},
 ): Promise<UpdateCheckOutcome> {
-  const { opencodeConfig, piConfig } = inspectHostConfigs(paths)
-  const targets: ('opencode' | 'pi')[] = []
+  const { opencodeConfig, piConfig, codexConfig } = inspectHostConfigs(paths)
+  const targets: ('opencode' | 'pi' | 'codex')[] = []
   if (opencodeConfig.installed) targets.push('opencode')
   if (piConfig.installed) targets.push('pi')
+  if (codexConfig.installed) targets.push('codex')
 
   if (targets.length === 0) {
     return { status: 'not-installed', currentVersion, targets }
@@ -734,11 +1011,32 @@ export async function updateInstalledAgentBridge(
     return { status: 'up-to-date', previousVersion, currentVersion, targets }
   }
 
-  const target: InstallTarget = targets.length === 2 ? 'all' : targets[0]!
-  const result = await installAgentBridge(target, paths, {
-    reloadOpenCode: options.reloadOpenCode,
-    version: currentVersion,
-  })
+  let result: InstallResult | undefined
+  if (targets.length === 3) {
+    result = await installAgentBridge('all', paths, {
+      reloadOpenCode: options.reloadOpenCode,
+      version: currentVersion,
+      skipExternalTools: options.skipExternalTools,
+      codexInstalledOverride: true,
+    })
+  } else {
+    const warnings: string[] = []
+    const combined: InstallResult = { runtimeDir: paths.runtimeDir, warnings }
+    for (const target of targets) {
+      const partial = await installAgentBridge(target, paths, {
+        reloadOpenCode: options.reloadOpenCode,
+        version: currentVersion,
+        skipExternalTools: options.skipExternalTools,
+        ...(target === 'codex' ? { codexInstalledOverride: true } : {}),
+      })
+      if (partial.opencode) combined.opencode = partial.opencode
+      if (partial.pi) combined.pi = partial.pi
+      if (partial.codex) combined.codex = partial.codex
+      warnings.push(...partial.warnings)
+    }
+    result = combined
+  }
+
   return {
     status: 'updated',
     ...(previousVersion ? { previousVersion } : {}),

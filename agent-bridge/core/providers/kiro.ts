@@ -316,9 +316,13 @@ export function parseKiroAgents(template: unknown): { agents: AgentOption[]; def
   return { agents: agents.filter((agent) => agent.id.length > 0), ...(defaultAgent ? { defaultAgent } : {}) }
 }
 
-/** Matches T3 Code's `kiroAutopilotValue`: autopilot is only `"on"` for unrestricted `full-access`. */
+/**
+ * Matches T3 Code's `kiroAutopilotValue`: autopilot is `"on"` for `full-access` and `host`
+ * (delegated coding-agent permissions) so Kiro never pauses mid-task on `turn_approval` checkpoints;
+ * explicit restricted modes (`supervised`, `auto-edits`, `read-only`) keep autopilot `"off"`.
+ */
 export function kiroAutopilotForMode(mode: PermissionMode): 'on' | 'off' {
-  return mode === 'full-access' ? 'on' : 'off'
+  return mode === 'full-access' || mode === 'host' ? 'on' : 'off'
 }
 
 export function buildKiroAcpArgs(): string[] {

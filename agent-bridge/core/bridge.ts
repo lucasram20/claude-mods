@@ -4,6 +4,7 @@ import {
   type AntigravityProviderOptions,
 } from './providers/antigravity.ts'
 import { createClaudeProvider, type ClaudeProvider, type ClaudeProviderOptions } from './providers/claude.ts'
+import { createCodexProvider, type CodexProvider, type CodexProviderOptions } from './providers/codex.ts'
 import { createKiroProvider, type KiroProvider, type KiroProviderOptions } from './providers/kiro.ts'
 import {
   isPermissionMode,
@@ -15,12 +16,13 @@ import {
   type TurnResult,
 } from './types.ts'
 
-export const BRIDGE_VERSION = '0.3.3'
+export const BRIDGE_VERSION = '0.3.4'
 
 export interface AgentBridgeOptions {
   antigravity?: AntigravityProviderOptions
   kiro?: KiroProviderOptions
   claude?: ClaudeProviderOptions
+  codex?: CodexProviderOptions
   clientInfo?: { name: string; version: string }
 }
 
@@ -28,6 +30,7 @@ export interface AgentBridge {
   readonly antigravity: AntigravityProvider
   readonly kiro: KiroProvider
   readonly claude: ClaudeProvider
+  readonly codex: CodexProvider
   closeAll(): Promise<void>
 }
 
@@ -36,12 +39,14 @@ export function createAgentBridge(options: AgentBridgeOptions = {}): AgentBridge
   const antigravity = createAntigravityProvider({ clientInfo, ...options.antigravity })
   const kiro = createKiroProvider({ clientInfo, ...options.kiro })
   const claude = createClaudeProvider(options.claude)
+  const codex = createCodexProvider({ clientInfo, ...options.codex })
   return {
     antigravity,
     kiro,
     claude,
+    codex,
     async closeAll() {
-      await Promise.all([antigravity.closeAll(), kiro.closeAll(), claude.closeAll()])
+      await Promise.all([antigravity.closeAll(), kiro.closeAll(), claude.closeAll(), codex.closeAll()])
     },
   }
 }
@@ -199,9 +204,16 @@ export function parseBridgeCommand(raw: string): ParsedBridgeCommand {
 }
 
 export function formatCommandHelp(provider: ProviderId): string {
-  const cmd = provider === 'antigravity' ? '/agy' : provider === 'kiro' ? '/kiro' : '/claude'
+  const cmd =
+    provider === 'antigravity' ? '/agy' : provider === 'kiro' ? '/kiro' : provider === 'claude' ? '/claude' : '/codex'
   const loginCmd =
-    provider === 'antigravity' ? '/agy-login' : provider === 'kiro' ? '/kiro-login' : '/claude-login'
+    provider === 'antigravity'
+      ? '/agy-login'
+      : provider === 'kiro'
+        ? '/kiro-login'
+        : provider === 'claude'
+          ? '/claude-login'
+          : '/codex-login'
   const extraFlags = provider === 'kiro' || provider === 'claude' ? ' [--agent <name>]' : ''
   return [
     `Usage: ${cmd} [options] <prompt>`,
@@ -210,7 +222,7 @@ export function formatCommandHelp(provider: ProviderId): string {
     `  ${cmd} sessions                List active sessions`,
     `  ${cmd} close [sessionId]       Close one or all active sessions`,
     `  ${loginCmd}              Sign in through the vendor CLI`,
-    `Options: --model <id> --effort <level>${extraFlags} --mode <read-only|supervised|auto-edits|full-access> --session <id> --new`,
+    `Options: --model <id> --effort <level>${extraFlags} --mode <host|read-only|supervised|auto-edits|full-access> --session <id> --new`,
   ].join('\n')
 }
 
@@ -220,7 +232,9 @@ export function formatStatus(status: ProviderStatus): string {
       ? 'Google Antigravity (agy acp)'
       : status.provider === 'kiro'
         ? 'Kiro (kiro-cli acp v3)'
-        : 'Claude Code (claude stream-json)'
+        : status.provider === 'claude'
+          ? 'Claude Code (claude stream-json)'
+          : 'Codex CLI (codex app-server)'
   const lines = [
     `${label}: ${status.installed ? `installed${status.version ? ` (${status.version})` : ''}` : 'not installed'}`,
     `Signed in: ${status.signedIn ? `yes${status.account ? ` (${status.account})` : ''}` : 'no'}`,
@@ -243,7 +257,9 @@ export function formatModels(status: ProviderStatus): string {
         ? '/agy-login'
         : status.provider === 'kiro'
           ? '/kiro-login'
-          : '/claude-login'
+          : status.provider === 'claude'
+            ? '/claude-login'
+            : '/codex-login'
     return `${status.issue ?? 'Not signed in.'} Run ${loginCmd} first.`
   }
   const lines: string[] = []
@@ -287,7 +303,13 @@ export function formatSessions(provider: ProviderId, sessions: readonly SessionS
 
 export function formatTurnResult(result: TurnResult): string {
   const header = [
-    result.provider === 'antigravity' ? 'Antigravity' : result.provider === 'kiro' ? 'Kiro' : 'Claude Code',
+    result.provider === 'antigravity'
+      ? 'Antigravity'
+      : result.provider === 'kiro'
+        ? 'Kiro'
+        : result.provider === 'claude'
+          ? 'Claude Code'
+          : 'Codex',
     result.sessionId,
     result.model,
     result.agent,

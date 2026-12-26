@@ -51,13 +51,19 @@ test('installs unified agent-bridge runtime (core/opencode/pi/claude) and safely
     'utf8',
   )
 
-  const res = await installAgentBridge('all', paths, { reloadOpenCode: false, version: '0.1.6' })
+  const res = await installAgentBridge('all', paths, {
+    reloadOpenCode: false,
+    version: '0.1.7',
+    codexInstalledOverride: false,
+  })
 
   // Runtime contains unified agent-bridge folders — never statusline, better-diff, legacy server/, or legacy commands/.
   assert.equal(existsSync(join(res.runtimeDir, 'core', 'bridge.ts')), true)
   assert.equal(existsSync(join(res.runtimeDir, 'opencode', 'index.ts')), true)
   assert.equal(existsSync(join(res.runtimeDir, 'pi', 'index.ts')), true)
   assert.equal(existsSync(join(res.runtimeDir, 'claude', 'main.ts')), true)
+  assert.equal(existsSync(join(res.runtimeDir, 'codex', 'server.ts')), true)
+  assert.equal(existsSync(join(res.runtimeDir, 'codex', 'models.ts')), true)
   assert.equal(existsSync(join(res.runtimeDir, '.claude-plugin', 'plugin.json')), true)
   assert.equal(existsSync(join(res.runtimeDir, 'hooks', 'register.ts')), true)
   assert.equal(existsSync(join(res.runtimeDir, 'hooks', 'hooks.json')), true)
@@ -65,6 +71,11 @@ test('installs unified agent-bridge runtime (core/opencode/pi/claude) and safely
   assert.equal(existsSync(join(res.runtimeDir, 'statusline')), false)
   assert.equal(existsSync(join(res.runtimeDir, 'better-diff')), false)
   assert.equal(existsSync(join(res.runtimeDir, 'server')), false)
+
+  // When codex CLI is not installed, Codex & codex-shim setup is skipped cleanly without creating ~/.codex or ~/.codex-shim.
+  assert.equal(res.codex?.skipped, true)
+  assert.equal(existsSync(paths.codexConfigPath), false)
+  assert.equal(existsSync(paths.codexShimModelsPath), false)
 
   // OpenCode installs as an auto-discovered directory plugin under ~/.config/opencode/plugins/agent-bridge/
   // and leaves opencode.json untouched (immune to Larp/provider scripts overwriting opencode.json).
@@ -84,7 +95,7 @@ test('installs unified agent-bridge runtime (core/opencode/pi/claude) and safely
   assert.match(pi.packages[1]!, /\/runtime\/pi$/)
 
   // Re-installing is idempotent (no duplicate entries).
-  await installAgentBridge('all', paths, { reloadOpenCode: false })
+  await installAgentBridge('all', paths, { reloadOpenCode: false, codexInstalledOverride: false })
   const ocSecond = JSON.parse(readFileSync(paths.opencodeConfigPath, 'utf8')) as { plugins: string[] }
   const piSecond = JSON.parse(readFileSync(paths.piSettingsPath, 'utf8')) as { packages: string[] }
   assert.deepEqual(ocSecond.plugins, ['existing-plugin'])
@@ -129,7 +140,7 @@ test('migrates legacy opencode.json plugin entry to auto-discovered plugins/agen
   assert.equal(before.opencodeConfig.installMode, 'legacy-config')
 
   // Installing/updating migrates to auto-discovered directory plugin and strips legacy opencode.json entry.
-  const migrated = await updateInstalledAgentBridge('0.1.6', paths, { reloadOpenCode: false })
+  const migrated = await updateInstalledAgentBridge('0.1.7', paths, { reloadOpenCode: false })
   assert.equal(migrated.status, 'updated')
   assert.deepEqual(migrated.targets, ['opencode'])
   assert.equal(existsSync(join(paths.opencodePluginDir, 'package.json')), true)
@@ -147,12 +158,12 @@ test('migrates legacy opencode.json plugin entry to auto-discovered plugins/agen
   assert.equal(after.opencodeConfig.installMode, 'directory')
 
   // Explicit helper call also keeps package.json valid.
-  installOpenCodeAutoPlugin(paths.opencodePluginDir, join(paths.runtimeDir, 'opencode'), paths.opencodeConfigPath, '0.1.6')
+  installOpenCodeAutoPlugin(paths.opencodePluginDir, join(paths.runtimeDir, 'opencode'), paths.opencodeConfigPath, '0.1.7')
   const manifest = JSON.parse(readFileSync(join(paths.opencodePluginDir, 'package.json'), 'utf8')) as {
     version: string
     exports: Record<string, string>
   }
-  assert.equal(manifest.version, '0.1.6')
+  assert.equal(manifest.version, '0.1.7')
   assert.equal(manifest.exports['.'], './index.ts')
   assert.equal(manifest.exports['./tui'], './tui.ts')
 })
@@ -187,11 +198,96 @@ test('replaces older relative repo paths cleanly when upgrading to runtime insta
 test('built standalone CLI bundle executes --help and --version cleanly with zero external deps', () => {
   assert.equal(existsSync(DIST_CLI), true, 'Expected dist/cli.mjs to be built before running tests')
   const help = execFileSync(process.execPath, [DIST_CLI, '--help'], { encoding: 'utf8', windowsHide: true })
-  assert.match(help, /Antigravity, Kiro & Claude Code/i)
+  assert.match(help, /Antigravity, Kiro, Claude Code & Codex/i)
   assert.match(help, /--install/)
   assert.match(help, /--update/)
+  assert.match(help, /--codex-bridge/)
   const version = execFileSync(process.execPath, [DIST_CLI, '--version'], { encoding: 'utf8', windowsHide: true }).trim()
   assert.match(version, /^\d+\.\d+\.\d+/)
+})
+
+test('installs Codex via codex-shim when codex CLI is detected, preserves larp/codex_shim config, and uninstalls cleanly', async (context) => {
+  const { paths } = makeSandbox(context)
+
+  mkdirSync(join(paths.homeDir, '.codex-shim'), { recursive: true })
+  writeFileSync(
+    paths.codexShimModelsPath,
+    JSON.stringify({
+      models: [
+        {
+          slug: 'larp-custom-openai-daybreak-red',
+          model: 'larp/daybreak-red',
+          display_name: 'Larp Daybreak Red',
+          provider: 'openai-responses',
+          base_url: 'http://127.0.0.1:47899/v1',
+          api_key: 'larp-key',
+          max_context_limit: 1_000_000,
+        },
+      ],
+    }),
+    'utf8',
+  )
+  mkdirSync(join(paths.homeDir, '.codex'), { recursive: true })
+  writeFileSync(
+    paths.codexConfigPath,
+    [
+      '# >>> codex-shim managed >>>',
+      'model = "larp-custom-openai-daybreak-red"',
+      'model_provider = "codex_shim"',
+      '[model_providers.codex_shim]',
+      'base_url = "http://127.0.0.1:8765/v1"',
+      '# <<< codex-shim managed <<<',
+      '',
+      '[model_providers.larp]',
+      'base_url = "http://127.0.0.1:47899/v1"',
+      '',
+    ].join('\n'),
+    'utf8',
+  )
+
+  const res = await installAgentBridge('codex', paths, {
+    version: '0.1.7',
+    codexInstalledOverride: true,
+    skipExternalTools: true,
+    antigravityModels: [
+      { id: 'gemini-helium', name: 'Gemini Helium', contextWindow: 1_048_576, maxOutputTokens: 65_536, input: ['text', 'image'] },
+    ],
+    kiroModels: [
+      { id: 'claude-sonnet-5.6', name: 'Claude Sonnet 5.6', contextWindow: 1_000_000, input: ['text', 'image'] },
+    ],
+  })
+
+  assert.equal(res.codex?.skipped, false)
+  assert.equal(res.codex?.addedModels, 2)
+  assert.equal(res.codex?.preservedModels, 1)
+  assert.equal(inspectHostConfigs(paths).codexConfig.installed, true)
+
+  const models = JSON.parse(readFileSync(paths.codexShimModelsPath, 'utf8')) as { models: { slug: string }[] }
+  assert.deepEqual(
+    models.models.map((m) => m.slug),
+    ['larp-custom-openai-daybreak-red', 'agy-acp-gemini-helium', 'kiro-acp-claude-sonnet-5-6'],
+  )
+
+  const toml = readFileSync(paths.codexConfigPath, 'utf8')
+  assert.match(toml, /model = "larp-custom-openai-daybreak-red"/)
+  assert.match(toml, /\[model_providers\.codex_shim\]/)
+  assert.match(toml, /\[model_providers\.larp\]/)
+  assert.match(toml, /\[mcp_servers\.agent-bridge\]/)
+
+  // Uninstall cleans ONLY Agent Bridge entries and keeps larp & codex_shim intact.
+  const un = await uninstallAgentBridge('codex', paths)
+  assert.equal(un.codex?.removedMcp, true)
+  assert.equal(un.codex?.removedModels, 2)
+  assert.equal(inspectHostConfigs(paths).codexConfig.installed, false)
+  const modelsAfter = JSON.parse(readFileSync(paths.codexShimModelsPath, 'utf8')) as { models: { slug: string }[] }
+  assert.deepEqual(
+    modelsAfter.models.map((m) => m.slug),
+    ['larp-custom-openai-daybreak-red'],
+  )
+  const tomlAfter = readFileSync(paths.codexConfigPath, 'utf8')
+  assert.match(tomlAfter, /model = "larp-custom-openai-daybreak-red"/)
+  assert.match(tomlAfter, /\[model_providers\.larp\]/)
+  assert.equal(tomlAfter.includes('[mcp_servers.agent-bridge]'), false)
 })
 
 test('bootstrap install scripts have no UTF-8 BOM (prevents PowerShell irm|iex hang) and clean line endings', () => {

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { Box, Text, useApp, useInput } from 'ink'
 import type { AgentBridge } from '../../core/bridge.ts'
 import type { ClaudeLoginFlow } from '../../core/providers/claude.ts'
+import type { CodexLoginFlow } from '../../core/providers/codex.ts'
 import type { KiroLoginFlow } from '../../core/providers/kiro.ts'
 import type { ProviderStatus } from '../../core/types.ts'
 import { createCliBridge, openAuthUrl } from './auth.ts'
@@ -32,6 +33,7 @@ type Screen =
   | { id: 'agy-paste'; url: string; profileDir: string }
   | { id: 'kiro-wait'; flow: KiroLoginFlow }
   | { id: 'claude-wait'; flow: ClaudeLoginFlow }
+  | { id: 'codex-wait'; flow: CodexLoginFlow }
   | { id: 'result'; title: string; tone: 'success' | 'error' | 'info'; lines: string[] }
 
 type CheckStepState = 'loading' | 'done' | 'warn'
@@ -42,6 +44,7 @@ interface ScanSteps {
   agy: { state: CheckStepState; detail: string }
   kiro: { state: CheckStepState; detail: string }
   claude: { state: CheckStepState; detail: string }
+  codex: { state: CheckStepState; detail: string }
 }
 
 const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
@@ -114,14 +117,16 @@ export function App({ version }: AppProps) {
   const [agyStatus, setAgyStatus] = useState<ProviderStatus | undefined>()
   const [kiroStatus, setKiroStatus] = useState<ProviderStatus | undefined>()
   const [claudeStatus, setClaudeStatus] = useState<ProviderStatus | undefined>()
+  const [codexStatus, setCodexStatus] = useState<ProviderStatus | undefined>()
   const [screen, setScreen] = useState<Screen>({ id: 'scanning' })
   const [steps, setSteps] = useState<ScanSteps>(() => {
-    // Immediate synchronous config scan so frame 1 already shows detected OpenCode/Pi state.
+    // Immediate synchronous config scan so frame 1 already shows detected host state.
     const configs = inspectHostConfigs(paths)
     const stamped = readVersionStamp(paths.runtimeDir)?.version ?? readVersionStamp(paths.bridgeHome)?.version
     const hostList = [
       ...(configs.opencodeConfig.installed ? ['OpenCode'] : []),
       ...(configs.piConfig.installed ? ['Pi'] : []),
+      ...(configs.codexConfig.installed ? ['Codex'] : []),
     ]
     return {
       hosts: {
@@ -129,12 +134,13 @@ export function App({ version }: AppProps) {
         detail:
           hostList.length > 0
             ? `Detected ${hostList.join(' & ')}${stamped ? ` (v${stamped})` : ''} — checking CLI binaries...`
-            : 'Checking OpenCode & Pi CLIs...',
+            : 'Checking OpenCode, Pi & Codex CLIs...',
       },
       release: { state: 'loading', detail: 'Checking latest GitHub release...' },
       agy: { state: 'loading', detail: 'Checking isolated Antigravity CLI profile...' },
       kiro: { state: 'loading', detail: 'Checking installed Kiro CLI account...' },
       claude: { state: 'loading', detail: 'Checking installed Claude Code account...' },
+      codex: { state: 'loading', detail: 'Checking installed Codex CLI & codex-shim...' },
     }
   })
 
@@ -143,11 +149,12 @@ export function App({ version }: AppProps) {
   const refreshAll = useCallback(async () => {
     setScreen({ id: 'scanning' })
     setSteps({
-      hosts: { state: 'loading', detail: 'Checking OpenCode & Pi configs and CLIs...' },
+      hosts: { state: 'loading', detail: 'Checking OpenCode, Pi & Codex configs and CLIs...' },
       release: { state: 'loading', detail: 'Checking latest GitHub release...' },
       agy: { state: 'loading', detail: 'Checking isolated Antigravity CLI profile...' },
       kiro: { state: 'loading', detail: 'Checking installed Kiro CLI account...' },
       claude: { state: 'loading', detail: 'Checking installed Claude Code account...' },
+      codex: { state: 'loading', detail: 'Checking installed Codex CLI & codex-shim...' },
     })
 
     const envPromise = inspectEnvironment(paths).then((nextEnv) => {
@@ -155,6 +162,7 @@ export function App({ version }: AppProps) {
       const installedHosts = [
         ...(nextEnv.opencodeConfig.installed ? ['OpenCode'] : []),
         ...(nextEnv.piConfig.installed ? ['Pi'] : []),
+        ...(nextEnv.codexConfig.installed ? ['Codex'] : []),
       ]
       setSteps((prev) => ({
         ...prev,
@@ -163,7 +171,7 @@ export function App({ version }: AppProps) {
           detail:
             installedHosts.length > 0
               ? `Installed in ${installedHosts.join(' & ')}${nextEnv.runtimeVersion ? ` (v${nextEnv.runtimeVersion})` : ''}`
-              : 'Not yet configured in OpenCode or Pi',
+              : 'Not yet configured in OpenCode, Pi, or Codex',
         },
       }))
       return nextEnv
@@ -234,7 +242,23 @@ export function App({ version }: AppProps) {
       return status
     })
 
-    await Promise.all([envPromise, releasePromise, agyPromise, kiroPromise, claudePromise])
+    const codexPromise = bridge.codex.status().then((status) => {
+      setCodexStatus(status)
+      setSteps((prev) => ({
+        ...prev,
+        codex: {
+          state: status.installed ? 'done' : 'warn',
+          detail: !status.installed
+            ? 'Not installed (Codex setup skipped automatically)'
+            : status.signedIn
+              ? `Ready (${status.account ?? 'codex'}) · ${status.models?.length ?? 0} models`
+              : 'Installed · signed out',
+        },
+      }))
+      return status
+    })
+
+    await Promise.all([envPromise, releasePromise, agyPromise, kiroPromise, claudePromise, codexPromise])
     setScreen({ id: 'menu' })
   }, [bridge, paths, version])
 
@@ -277,13 +301,24 @@ export function App({ version }: AppProps) {
               ...(res.pi.backupPath ? [`  Backup: ${res.pi.backupPath}`] : []),
             ]
           : []),
+        ...(res.codex
+          ? res.codex.skipped
+            ? [`Codex skipped: ${res.codex.reason}`]
+            : [
+                `Codex (codex-shim) configured: ${res.codex.modelsJsonPath}`,
+                `  Merged ${res.codex.addedModels ?? 0} Antigravity/Kiro ACP models (preserved ${res.codex.preservedModels ?? 0} existing)`,
+                `  MCP block: ${res.codex.configPath}`,
+                ...(res.codex.backupPath ? [`  Backup: ${res.codex.backupPath}`] : []),
+              ]
+          : []),
         ...res.warnings.map((w) => `Note: ${w}`),
         '',
         'Next steps:',
-        '  • In OpenCode: run /agy-login, /kiro-login, or /claude-login, then pick models in /models',
-        '  • In Pi: run /agy-login, /kiro-login, or /claude-login, pick models in /model, and Shift+Tab for effort levels',
+        '  • In OpenCode: run /agy-login, /kiro-login, /claude-login, or /codex-login, then pick models in /models',
+        '  • In Pi: run /agy-login, /kiro-login, /claude-login, or /codex-login, pick models in /model, and Shift+Tab for effort',
+        '  • In Codex: select Antigravity / Kiro ACP models via codex-shim (requires `codex-shim start` + `agent-bridge --codex-bridge start`)',
         '  • In Claude Code: run `claude --plugin-dir ~/.agent-bridge/runtime` (leaves ~/.claude/settings.json untouched)',
-        '  • Disconnect anytime via /agy-logout, /kiro-logout, /claude-logout, or this installer CLI',
+        '  • Disconnect anytime via /agy-logout, /kiro-logout, /claude-logout, /codex-logout, or this installer CLI',
       ]
       setScreen({ id: 'result', title: `Agent Bridge v${version} Ready`, tone: 'success', lines })
     } catch (error) {
@@ -594,7 +629,9 @@ export function App({ version }: AppProps) {
     })
   }
 
-  const installedAnyHost = Boolean(env?.opencodeConfig.installed || env?.piConfig.installed)
+  const installedAnyHost = Boolean(
+    env?.opencodeConfig.installed || env?.piConfig.installed || env?.codexConfig.installed,
+  )
   const runtimeVer = env?.runtimeVersion ?? env?.installedVersion
   const runtimeOutdated = installedAnyHost && (!runtimeVer || compareSemver(runtimeVer, version) < 0)
   const newerReleaseExists = Boolean(release?.latestVersion && compareSemver(release.latestVersion, version) > 0)
@@ -616,6 +653,12 @@ export function App({ version }: AppProps) {
     : claudeStatus.signedIn
       ? `signed in (${claudeStatus.account ?? 'claude'}) · ${claudeStatus.models?.length ?? 0} models`
       : `installed${claudeStatus.version ? ` v${claudeStatus.version}` : ''} · signed out`
+
+  const codexSummary = !codexStatus?.installed
+    ? 'not installed (skipped automatically during install)'
+    : codexStatus.signedIn
+      ? `ready (${codexStatus.account ?? 'codex'}) · ${codexStatus.models?.length ?? 0} models`
+      : `installed${codexStatus.version ? ` v${codexStatus.version}` : ''} · signed out`
 
   const menuOptions: SelectOption[] = [
     ...(runtimeOutdated
@@ -664,7 +707,7 @@ export function App({ version }: AppProps) {
     { label: 'Exit', value: 'exit' },
   ]
 
-  const completedSteps = [steps.hosts, steps.release, steps.agy, steps.kiro, steps.claude].filter(
+  const completedSteps = [steps.hosts, steps.release, steps.agy, steps.kiro, steps.claude, steps.codex].filter(
     (s) => s.state !== 'loading',
   ).length
 
@@ -682,21 +725,22 @@ export function App({ version }: AppProps) {
           ) : null}
         </Box>
         <Text color="gray">
-          Unified Antigravity (isolated ACP), Kiro (ACP v3) & Claude Code providers for OpenCode and Pi
+          Unified Antigravity (isolated ACP), Kiro (ACP v3), Claude Code & Codex across OpenCode, Pi, Claude Code & Codex
         </Text>
       </Box>
 
       {screen.id === 'scanning' ? (
         <Box marginTop={1} flexDirection="column" borderStyle="single" borderColor="cyan" paddingX={1}>
           <Text bold color="cyan">
-            Checking environment ({completedSteps}/5)...
+            Checking environment ({completedSteps}/6)...
           </Text>
           <Box marginTop={1} flexDirection="column">
-            <StepLoaderRow label="OpenCode & Pi" state={steps.hosts.state} detail={steps.hosts.detail} spinner={scanSpinner} />
+            <StepLoaderRow label="OpenCode, Pi & Codex" state={steps.hosts.state} detail={steps.hosts.detail} spinner={scanSpinner} />
             <StepLoaderRow label="GitHub Release" state={steps.release.state} detail={steps.release.detail} spinner={scanSpinner} />
             <StepLoaderRow label="Antigravity (agy)" state={steps.agy.state} detail={steps.agy.detail} spinner={scanSpinner} />
             <StepLoaderRow label="Kiro (kiro-cli)" state={steps.kiro.state} detail={steps.kiro.detail} spinner={scanSpinner} />
             <StepLoaderRow label="Claude Code" state={steps.claude.state} detail={steps.claude.detail} spinner={scanSpinner} />
+            <StepLoaderRow label="Codex (codex-shim)" state={steps.codex.state} detail={steps.codex.detail} spinner={scanSpinner} />
           </Box>
         </Box>
       ) : env ? (
@@ -723,9 +767,21 @@ export function App({ version }: AppProps) {
                   : 'CLI not found on PATH'
             }
           />
+          <StatusRow
+            label="Codex (codex-shim)"
+            ok={env.codexConfig.installed}
+            detail={
+              !env.codexBin.installed
+                ? 'Codex CLI not found on PATH (will be skipped)'
+                : env.codexConfig.installed
+                  ? `configured${env.codexShimBin.installed ? ' · codex-shim ready' : ' · install codex-shim'}${env.codexBridgeRunning ? ' · bridge running' : ''}`
+                  : `Codex CLI v${env.codexBin.version ?? '?'} detected · not configured`
+            }
+          />
           <StatusRow label="Antigravity (agy)" ok={Boolean(agyStatus?.signedIn)} detail={agySummary} />
           <StatusRow label="Kiro (kiro-cli)" ok={Boolean(kiroStatus?.signedIn)} detail={kiroSummary} />
           <StatusRow label="Claude Code" ok={Boolean(claudeStatus?.signedIn)} detail={claudeSummary} />
+          <StatusRow label="Codex Models" ok={Boolean(codexStatus?.signedIn)} detail={codexSummary} />
         </Box>
       ) : null}
 
@@ -766,9 +822,19 @@ export function App({ version }: AppProps) {
             <Box marginTop={1}>
               <SelectMenu<InstallTarget | 'back'>
                 options={[
-                  { label: 'OpenCode + Pi (Recommended)', value: 'all', hint: 'Installs both plugins from ~/.agent-bridge/runtime' },
+                  {
+                    label: 'OpenCode + Pi + Codex if installed (Recommended)',
+                    value: 'all',
+                    hint: 'Installs plugins from ~/.agent-bridge/runtime; skips Codex if `codex` is absent',
+                  },
                   { label: 'OpenCode only', value: 'opencode', hint: paths.opencodeConfigPath },
                   { label: 'Pi only', value: 'pi', hint: paths.piSettingsPath },
+                  {
+                    label: 'Codex only (via codex-shim)',
+                    value: 'codex',
+                    hint: env?.codexBin.installed ? paths.codexShimModelsPath : 'codex CLI not detected',
+                    disabled: !env?.codexBin.installed,
+                  },
                   { label: '← Back', value: 'back' },
                 ]}
                 onCancel={() => setScreen({ id: 'menu' })}
@@ -787,9 +853,10 @@ export function App({ version }: AppProps) {
             <Box marginTop={1}>
               <SelectMenu<InstallTarget | 'back'>
                 options={[
-                  { label: 'OpenCode + Pi (+ remove runtime)', value: 'all' },
+                  { label: 'All hosts (+ remove runtime)', value: 'all' },
                   { label: 'OpenCode only', value: 'opencode' },
                   { label: 'Pi only', value: 'pi' },
+                  { label: 'Codex only (codex-shim models + MCP block)', value: 'codex' },
                   { label: '← Back', value: 'back' },
                 ]}
                 onCancel={() => setScreen({ id: 'menu' })}

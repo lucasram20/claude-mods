@@ -25,6 +25,7 @@ import type {
 
 export const HEADER_SESSION_ID = 'x-agent-bridge-session-id'
 export const HEADER_REQUEST_KIND = 'x-agent-bridge-kind'
+export const HEADER_AGENT_ID = 'x-agent-bridge-agent-id'
 
 export interface AcpLanguageModelRunner {
   run(input: {
@@ -34,6 +35,7 @@ export interface AcpLanguageModelRunner {
     images?: readonly PromptImage[]
     effort?: string
     openCodeSessionId?: string
+    openCodeAgentId?: string
     kind: string
     signal: AbortSignal
     onEvent: (event: TurnEvent) => void
@@ -215,6 +217,7 @@ export function createAcpLanguageModel(config: AcpLanguageModelOptions): Languag
       const signal = options.abortSignal ? AbortSignal.any([abort.signal, options.abortSignal]) : abort.signal
       const headers = options.headers ?? {}
       const openCodeSessionId = headers[HEADER_SESSION_ID]
+      const openCodeAgentId = headers[HEADER_AGENT_ID]
       const kind = headers[HEADER_REQUEST_KIND] ?? 'primary'
       const effort = readEffortOption(options.providerOptions, config.providerId)
       const { text: promptText, images } = extractPromptContent(options.prompt, kind !== 'primary')
@@ -365,6 +368,7 @@ export function createAcpLanguageModel(config: AcpLanguageModelOptions): Languag
               ...(images.length > 0 ? { images } : {}),
               ...(effort ? { effort } : {}),
               ...(openCodeSessionId ? { openCodeSessionId } : {}),
+              ...(openCodeAgentId ? { openCodeAgentId } : {}),
               kind,
               signal,
               onEvent: emit,
