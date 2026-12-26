@@ -399,3 +399,29 @@ test('detects installed OpenCode/Pi host(s) and updates only when a newer versio
   const afterUpgrade = await updateInstalledAgentBridge('0.1.1', paths, { reloadOpenCode: false })
   assert.equal(afterUpgrade.status, 'up-to-date')
 })
+
+test('bundled dist/cli.mjs runs --codex-bridge status and --install pi cleanly without premature exit', (context) => {
+  if (!existsSync(DIST_CLI)) return
+  const { home } = makeSandbox(context)
+  const sandboxEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: home,
+    USERPROFILE: home,
+    AGENT_BRIDGE_HOME: join(home, '.agent-bridge'),
+    PI_CODING_AGENT_DIR: join(home, '.pi', 'agent'),
+  }
+
+  const statusOut = execFileSync(process.execPath, [DIST_CLI, '--codex-bridge', 'status'], {
+    encoding: 'utf8',
+    env: sandboxEnv,
+  })
+  assert.match(statusOut, /Agent Bridge Codex ACP server:/)
+
+  const installOut = execFileSync(process.execPath, [DIST_CLI, '--install', 'pi'], {
+    encoding: 'utf8',
+    env: sandboxEnv,
+  })
+  assert.match(installOut, /Installed Agent Bridge v\d+\.\d+\.\d+ \(pi\)/)
+  assert.equal(existsSync(join(home, '.pi', 'agent', 'settings.json')), true)
+  assert.equal(existsSync(join(home, '.agent-bridge', 'runtime', 'codex', 'ensure.ts')), true)
+})

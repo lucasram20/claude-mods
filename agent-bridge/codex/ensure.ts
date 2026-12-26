@@ -111,24 +111,3 @@ export async function ensureCodexDaemons(runtimeDir?: string): Promise<{ bridgeO
   const [bridgeOk, shimOk] = await Promise.all([ensureBridge(runtimeDir), ensureCodexShim()])
   return { bridgeOk, shimOk }
 }
-
-const isDirectRun =
-  typeof process.argv[1] === 'string' &&
-  resolve(process.argv[1]).toLowerCase() === resolve(fileURLToPath(import.meta.url)).toLowerCase()
-
-if (isDirectRun) {
-  const verbose = process.argv.includes('--verbose')
-  ensureCodexDaemons()
-    .then(({ bridgeOk, shimOk }) => {
-      if (verbose) {
-        process.stdout.write(
-          `codex-shim (${CODEX_SHIM_HOST}:${CODEX_SHIM_PORT}): ${shimOk ? 'running' : 'stopped'}\n` +
-            `agent-bridge (${BRIDGE_HOST}:${BRIDGE_PORT}): ${bridgeOk ? 'running' : 'stopped'}\n`,
-        )
-      }
-      process.exit(0)
-    })
-    .catch(() => {
-      process.exit(0)
-    })
-}
