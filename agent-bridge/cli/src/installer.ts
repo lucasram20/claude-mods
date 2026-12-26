@@ -619,7 +619,7 @@ export function installOpenCodeAutoPlugin(
   pluginDir: string,
   runtimeOpenCodeDir: string,
   opencodeConfigPath: string,
-  version = '0.1.7',
+  version = '0.1.8',
 ): { configPath: string; pluginPath: string; backupPath?: string } {
   const resolvedPluginDir = resolve(pluginDir)
   const resolvedRuntimeDir = resolve(runtimeOpenCodeDir)
@@ -862,7 +862,9 @@ export async function installAgentBridge(
         antigravityModels: agyModels,
         kiroModels,
       })
-      const merged = mergeCodexShimModels(paths.codexShimModelsPath, entries)
+      const merged = mergeCodexShimModels(paths.codexShimModelsPath, entries, {
+        replaceLegacyOmniKiro: true,
+      })
       const mcp = patchCodexMcpConfig(paths.codexConfigPath, join(paths.runtimeDir, 'claude', 'main.ts'))
 
       let shimGenerated = false
@@ -882,6 +884,15 @@ export async function installAgentBridge(
             warnings.push(
               `codex-shim ${alreadyConfiguredShim ? 'generate' : 'enable'} did not finish cleanly — run \`codex-shim generate\` manually after starting codex-shim.`,
             )
+          } else if (alreadyConfiguredShim) {
+            const shimStatus = await runCommandQuick('codex-shim', ['status'], 4_000)
+            if (!shimStatus.ok || /stopped/i.test(shimStatus.output)) {
+              await runCommandQuick('codex-shim', ['start'], 10_000)
+            }
+          }
+          if (shimGenerated) {
+            // Restart Codex's managed app-server daemon so running Codex CLI/Desktop reloads `custom_model_catalog.json`.
+            await runCommandQuick('codex', ['app-server', 'daemon', 'restart'], 10_000)
           }
         }
         bridgeStarted = await startCodexBridgeDaemon(paths.runtimeDir, paths.codexBridgePidPath)

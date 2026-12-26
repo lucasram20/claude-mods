@@ -327,6 +327,24 @@ test('codex-shim models.json merge and ~/.codex/config.toml MCP patch preserve e
           api_key: 'larp-secret',
           max_context_limit: 1_000_000,
         },
+        {
+          slug: 'omni-kiro-gpt-5-6-luna',
+          model: 'kr/gpt-5.6-luna',
+          display_name: 'Kiro — GPT-5.6 Luna',
+          provider: 'generic-chat-completion-api',
+          base_url: 'http://127.0.0.1:20128/v1',
+          api_key: 'omni-key',
+          max_context_limit: 400_000,
+        },
+        {
+          slug: 'omni-grok-4-6',
+          model: 'gc/grok-4.6',
+          display_name: 'Grok — 4.6',
+          provider: 'generic-chat-completion-api',
+          base_url: 'http://127.0.0.1:20128/v1',
+          api_key: 'omni-key',
+          max_context_limit: 500_000,
+        },
       ],
     }),
     'utf8',
@@ -353,27 +371,45 @@ test('codex-shim models.json merge and ~/.codex/config.toml MCP patch preserve e
       { id: 'gemini-helium', name: 'Gemini Helium', contextWindow: 1_048_576, maxOutputTokens: 65_536, input: ['text', 'image'] },
     ],
     kiroModels: [
-      { id: 'claude-sonnet-5.6', name: 'Claude Sonnet 5.6', contextWindow: 1_000_000, input: ['text', 'image'] },
-      { id: 'auto', name: 'Auto', contextWindow: 1_000_000, input: ['text'] },
+      { id: 'auto', name: 'auto', contextWindow: 1_000_000, input: ['text'] },
+      { id: 'claude-sonnet-5.6', name: 'claude-sonnet-5.6', contextWindow: 1_000_000, input: ['text', 'image'] },
     ],
   })
   assert.equal(entries.length, 3)
   assert.equal(entries[0]?.slug, 'agy-acp-gemini-helium')
+  assert.equal(entries[0]?.display_name, 'Antigravity ACP — Gemini Helium')
+  assert.equal(entries[0]?.index, 900)
   assert.equal(entries[0]?.no_image_support, false)
+  // Flagship claude-sonnet-5.6 sorts ahead of `auto` with clean display names and descending index.
+  assert.equal(entries[1]?.slug, 'kiro-acp-claude-sonnet-5-6')
+  assert.equal(entries[1]?.display_name, 'Kiro ACP — Claude Sonnet 5.6')
+  assert.equal(entries[1]?.index, 899)
   assert.equal(entries[2]?.slug, 'kiro-acp-auto')
+  assert.equal(entries[2]?.display_name, 'Kiro ACP — Auto')
+  assert.equal(entries[2]?.index, 898)
   assert.equal(entries[2]?.no_image_support, true)
 
-  const merged = mergeCodexShimModels(modelsJsonPath, entries)
+  const merged = mergeCodexShimModels(modelsJsonPath, entries, { replaceLegacyOmniKiro: true })
   assert.equal(merged.addedCount, 3)
-  assert.equal(merged.preservedCount, 1)
+  assert.equal(merged.preservedCount, 2)
+  assert.equal(merged.removedLegacyCount, 1)
   assert.equal(hasManagedCodexShimModels(modelsJsonPath), true)
 
-  // Re-merging is idempotent (no duplicate agy-acp-* / kiro-acp-* entries).
-  const mergedAgain = mergeCodexShimModels(modelsJsonPath, entries)
-  assert.equal(mergedAgain.preservedCount, 1)
+  // Re-merging is idempotent (no duplicate agy-acp-* / kiro-acp-* entries) and preserves larp + non-Kiro omni models.
+  const mergedAgain = mergeCodexShimModels(modelsJsonPath, entries, { replaceLegacyOmniKiro: true })
+  assert.equal(mergedAgain.preservedCount, 2)
+  assert.equal(mergedAgain.removedLegacyCount, 0)
   const modelsAfter = JSON.parse(readFileSync(modelsJsonPath, 'utf8')) as { models: { slug: string }[] }
-  assert.equal(modelsAfter.models.length, 4)
-  assert.equal(modelsAfter.models[0]?.slug, 'larp-custom-openai-daybreak-red')
+  assert.deepEqual(
+    modelsAfter.models.map((m) => m.slug),
+    [
+      'larp-custom-openai-daybreak-red',
+      'omni-grok-4-6',
+      'agy-acp-gemini-helium',
+      'kiro-acp-claude-sonnet-5-6',
+      'kiro-acp-auto',
+    ],
+  )
 
   // Patching config.toml preserves codex-shim & larp sections untouched.
   patchCodexMcpConfig(codexConfigPath, join(root, 'runtime', 'claude', 'main.ts'))
@@ -392,7 +428,7 @@ test('codex-shim models.json merge and ~/.codex/config.toml MCP patch preserve e
   const remainingModels = JSON.parse(readFileSync(modelsJsonPath, 'utf8')) as { models: { slug: string }[] }
   assert.deepEqual(
     remainingModels.models.map((m) => m.slug),
-    ['larp-custom-openai-daybreak-red'],
+    ['larp-custom-openai-daybreak-red', 'omni-grok-4-6'],
   )
 
   const unpatched = unpatchCodexMcpConfig(codexConfigPath)

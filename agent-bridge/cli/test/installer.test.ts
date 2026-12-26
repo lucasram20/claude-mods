@@ -53,7 +53,7 @@ test('installs unified agent-bridge runtime (core/opencode/pi/claude) and safely
 
   const res = await installAgentBridge('all', paths, {
     reloadOpenCode: false,
-    version: '0.1.7',
+    version: '0.1.8',
     codexInstalledOverride: false,
   })
 
@@ -140,7 +140,7 @@ test('migrates legacy opencode.json plugin entry to auto-discovered plugins/agen
   assert.equal(before.opencodeConfig.installMode, 'legacy-config')
 
   // Installing/updating migrates to auto-discovered directory plugin and strips legacy opencode.json entry.
-  const migrated = await updateInstalledAgentBridge('0.1.7', paths, { reloadOpenCode: false })
+  const migrated = await updateInstalledAgentBridge('0.1.8', paths, { reloadOpenCode: false })
   assert.equal(migrated.status, 'updated')
   assert.deepEqual(migrated.targets, ['opencode'])
   assert.equal(existsSync(join(paths.opencodePluginDir, 'package.json')), true)
@@ -158,12 +158,12 @@ test('migrates legacy opencode.json plugin entry to auto-discovered plugins/agen
   assert.equal(after.opencodeConfig.installMode, 'directory')
 
   // Explicit helper call also keeps package.json valid.
-  installOpenCodeAutoPlugin(paths.opencodePluginDir, join(paths.runtimeDir, 'opencode'), paths.opencodeConfigPath, '0.1.7')
+  installOpenCodeAutoPlugin(paths.opencodePluginDir, join(paths.runtimeDir, 'opencode'), paths.opencodeConfigPath, '0.1.8')
   const manifest = JSON.parse(readFileSync(join(paths.opencodePluginDir, 'package.json'), 'utf8')) as {
     version: string
     exports: Record<string, string>
   }
-  assert.equal(manifest.version, '0.1.7')
+  assert.equal(manifest.version, '0.1.8')
   assert.equal(manifest.exports['.'], './index.ts')
   assert.equal(manifest.exports['./tui'], './tui.ts')
 })
@@ -223,6 +223,15 @@ test('installs Codex via codex-shim when codex CLI is detected, preserves larp/c
           api_key: 'larp-key',
           max_context_limit: 1_000_000,
         },
+        {
+          slug: 'omni-kiro-claude-sonnet-5',
+          model: 'kr/claude-sonnet-5',
+          display_name: 'Kiro — Claude Sonnet 5',
+          provider: 'generic-chat-completion-api',
+          base_url: 'http://127.0.0.1:20128/v1',
+          api_key: 'omni-key',
+          max_context_limit: 400_000,
+        },
       ],
     }),
     'utf8',
@@ -246,7 +255,7 @@ test('installs Codex via codex-shim when codex CLI is detected, preserves larp/c
   )
 
   const res = await installAgentBridge('codex', paths, {
-    version: '0.1.7',
+    version: '0.1.8',
     codexInstalledOverride: true,
     skipExternalTools: true,
     antigravityModels: [

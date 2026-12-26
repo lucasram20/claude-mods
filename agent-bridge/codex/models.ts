@@ -18,6 +18,7 @@ export interface CodexShimModelEntry {
   provider: 'openai-responses'
   base_url: string
   api_key: string
+  index: number
   max_context_limit: number
   max_output_tokens?: number
   no_image_support?: boolean
@@ -35,6 +36,56 @@ const FALLBACK_KIRO_MODELS: readonly ModelOption[] = [
   { id: 'claude-opus-5.5', name: 'Claude Opus 5.5', contextWindow: 1_000_000, maxOutputTokens: 32_000, input: ['text', 'image'] },
   { id: 'auto', name: 'Auto', contextWindow: 1_000_000, maxOutputTokens: 32_000, input: ['text'] },
 ]
+
+/**
+ * Priority rank for Kiro models in Codex's picker so flagship models appear first
+ * (ahead of `auto`, `amazon-ergo`, and older tiers).
+ */
+const KIRO_DISPLAY_RANK: readonly string[] = [
+  'claude-sonnet-5.6',
+  'claude-opus-5.5',
+  'claude-sonnet-5.5',
+  'claude-haiku-5.5',
+  'gpt-5.6-luna',
+  'gpt-5.6-terra',
+  'gpt-5.6-sol',
+  'grok-4.7',
+  'kimi-k3',
+  'claude-opus-5',
+  'claude-sonnet-5',
+  'claude-opus-4.8',
+  'claude-opus-4.7',
+  'claude-opus-4.6',
+  'claude-sonnet-4.6',
+]
+
+function prettyModelLabel(model: ModelOption): string {
+  const raw = (model.name || model.id).trim()
+  // Keep already human-formatted names (e.g. "Gemini Helium", "Claude Sonnet 5.6").
+  if (raw !== model.id.trim() && /[A-Z ]/.test(raw)) return raw
+  return raw
+    .split('-')
+    .map((part) => {
+      const lower = part.toLowerCase()
+      if (lower === 'gpt') return 'GPT'
+      if (lower === 'glm') return 'GLM'
+      if (/^\d/.test(part)) return part
+      return part.charAt(0).toUpperCase() + part.slice(1)
+    })
+    .join(' ')
+}
+
+function sortKiroModelsForCodex(models: readonly ModelOption[]): ModelOption[] {
+  const rankOf = (id: string): number => {
+    const lower = id.toLowerCase()
+    const explicit = KIRO_DISPLAY_RANK.indexOf(lower)
+    if (explicit >= 0) return explicit
+    if (lower === 'auto') return 900
+    if (lower === 'amazon-ergo') return 901
+    return 500
+  }
+  return [...models].sort((a, b) => rankOf(a.id) - rankOf(b.id))
+}
 
 function slugify(value: string): string {
   return value
@@ -66,12 +117,18 @@ export function buildCodexShimModelEntries(input: {
   const baseUrl = (input.baseUrl ?? `http://${DEFAULT_CODEX_BRIDGE_HOST}:${DEFAULT_CODEX_BRIDGE_PORT}/v1`).replace(/\/+$/, '')
   const apiKey = input.apiKey ?? CODEX_SHIM_LOCAL_API_KEY
   const agy = input.antigravityModels && input.antigravityModels.length > 0 ? input.antigravityModels : FALLBACK_AGY_MODELS
-  const kiro = input.kiroModels && input.kiroModels.length > 0 ? input.kiroModels : FALLBACK_KIRO_MODELS
+  const kiro = sortKiroModelsForCodex(
+    input.kiroModels && input.kiroModels.length > 0 ? input.kiroModels : FALLBACK_KIRO_MODELS,
+  )
 
   const entries: CodexShimModelEntry[] = []
   const seen = new Set<string>()
+  // `codex-shim` computes `priority = max(1, 1000 - index)` and Codex sorts `priority` ascending.
+  // Assigning descending indices from 900 yields priority 100, 101, 102... so Agent Bridge's
+  // Antigravity & Kiro ACP models appear right at the top of Codex's `/model` list in exact order.
+  let nextIndex = 900
 
-  const pushEntry = (prefix: 'agy-acp' | 'kiro-acp', labelSuffix: string, model: ModelOption) => {
+  const pushEntry = (prefix: 'agy-acp' | 'kiro-acp', providerLabel: string, model: ModelOption) => {
     const slug = `${prefix}-${slugify(model.id)}`
     if (!model.id.trim() || seen.has(slug)) return
     seen.add(slug)
@@ -79,10 +136,11 @@ export function buildCodexShimModelEntries(input: {
     entries.push({
       slug,
       model: `${prefix}/${model.id}`,
-      display_name: `${model.name || model.id} (${labelSuffix})`,
+      display_name: `${providerLabel} — ${prettyModelLabel(model)}`,
       provider: 'openai-responses',
       base_url: baseUrl,
       api_key: apiKey,
+      index: nextIndex--,
       max_context_limit: model.contextWindow ?? 200_000,
       ...(model.maxOutputTokens ? { max_output_tokens: model.maxOutputTokens } : {}),
       no_image_support: !hasVision,
@@ -109,14 +167,34 @@ function isManagedShimEntry(entry: unknown): boolean {
   )
 }
 
+/** Identifies legacy OmniRoute Kiro proxy entries (`omni-kiro-*` / `kr/*` on `127.0.0.1:20128`). */
+export function isLegacyOmniKiroEntry(entry: unknown): boolean {
+  if (!entry || typeof entry !== 'object') return false
+  const rec = entry as Record<string, unknown>
+  if (isManagedShimEntry(rec)) return false
+  const slug = typeof rec.slug === 'string' ? rec.slug.toLowerCase() : ''
+  const model = typeof rec.model === 'string' ? rec.model.toLowerCase() : ''
+  const baseUrl = String(rec.base_url ?? rec.baseUrl ?? '').toLowerCase()
+  if (slug.startsWith('omni-kiro-')) return true
+  return model.startsWith('kr/') && /127\.0\.0\.1:20128|localhost:20128/.test(baseUrl)
+}
+
 /**
  * Merges Agent Bridge's Antigravity & Kiro ACP entries into `~/.codex-shim/models.json`,
  * preserving every existing user, `larp`, or BYOK model untouched.
+ * When `replaceLegacyOmniKiro` is true, also removes stale OmniRoute Kiro proxy entries (`omni-kiro-*`).
  */
 export function mergeCodexShimModels(
   modelsJsonPath: string,
   entries: readonly CodexShimModelEntry[],
-): { modelsJsonPath: string; addedCount: number; preservedCount: number; backupPath?: string } {
+  options: { replaceLegacyOmniKiro?: boolean } = {},
+): {
+  modelsJsonPath: string
+  addedCount: number
+  preservedCount: number
+  removedLegacyCount: number
+  backupPath?: string
+} {
   const backupPath = ensureBackup(modelsJsonPath)
   let root: Record<string, unknown> = { models: [] }
   let listKey: 'models' | 'customModels' = 'models'
@@ -140,7 +218,15 @@ export function mergeCodexShimModels(
     }
   }
 
-  const preserved = existingRows.filter((row) => !isManagedShimEntry(row))
+  let removedLegacyCount = 0
+  const preserved = existingRows.filter((row) => {
+    if (isManagedShimEntry(row)) return false
+    if (options.replaceLegacyOmniKiro && isLegacyOmniKiroEntry(row)) {
+      removedLegacyCount += 1
+      return false
+    }
+    return true
+  })
   root[listKey] = [...preserved, ...entries]
   mkdirSync(dirname(modelsJsonPath), { recursive: true })
   writeFileSync(modelsJsonPath, `${JSON.stringify(root, null, 2)}\n`, 'utf8')
@@ -148,6 +234,7 @@ export function mergeCodexShimModels(
     modelsJsonPath,
     addedCount: entries.length,
     preservedCount: preserved.length,
+    removedLegacyCount,
     ...(backupPath ? { backupPath } : {}),
   }
 }
