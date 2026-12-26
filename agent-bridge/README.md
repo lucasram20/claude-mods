@@ -46,7 +46,7 @@ Once installed, run `agent-bridge` anytime to launch the interactive Ink UI (wit
 | **OpenCode v2** | [`opencode/README.md`](opencode/README.md) | `agy-acp`, `kiro-acp`, `claude-acp` & `codex-acp` providers in `/models`, native `Build`/`Plan` permission delegation (`ctx.permission.assert`), thinking & tool blocks, `/agy-login`, `/kiro-login`, `/claude-login`, `/codex-login`, `/agent-bridge` |
 | **Pi v1.8** | [`pi/README.md`](pi/README.md) | `agy-acp`, `kiro-acp`, `claude-acp` & `codex-acp` providers in `/model`, exact `thinkingLevelMap` Shift+Tab effort, thinking/tool blocks, `/login`, logout commands, `session_shutdown` cleanup |
 | **Codex CLI + [`codex-shim`](https://github.com/sybil-solutions/codex-shim)** | [`codex/`](codex/) | Loopback OpenAI Responses/Chat ACP bridge (`127.0.0.1:18765`) + `codex-shim` model catalog merge (`agy-acp-*`, `kiro-acp-*`) + `[mcp_servers.agent-bridge]` (preserves existing `larp` & BYOK models; skipped automatically if `codex` is not installed) |
-| **Claude Code** | [`claude/README.md`](claude/README.md) | Unified stdio MCP plugin (`agy_*`, `kiro_*`, `codex_*`) + zero-token mod commands (`hooks/register.ts`, leaves `~/.claude/settings.json` untouched) |
+| **Claude Code** | [`claude/README.md`](claude/README.md) | Unified stdio MCP plugin (`agy_*`, `kiro_*`, `codex_*`) + zero-token mod commands (`hooks/register.ts`); auto-installed into `~/.claude/skills/agent-bridge/` by the CLI installer if `claude` is on `PATH` (auto-skipped if absent; preserves existing marketplace installs and **never** touches `~/.claude/settings.json`) |
 | **Vendor Research** | [`RESEARCH.md`](RESEARCH.md) | Vendor terms, T3 Code ACP notes, Claude Code `stream-json` & Codex App Server notes |
 
 ## Codex (codex-shim)
@@ -57,6 +57,11 @@ Using Antigravity and Kiro ACP models inside **Codex CLI / Desktop** requires [`
 - **Automatic `codex-shim` setup:** When `codex` is detected, `agent-bridge --install all` (or `--install codex`) installs `codex-shim` if missing, merges `agy-acp-*` and `kiro-acp-*` entries (`provider: "openai-responses"`, `base_url: "http://127.0.0.1:18765/v1"`) into `~/.codex-shim/models.json`, adds a marker-bounded `[mcp_servers.agent-bridge]` block to `~/.codex/config.toml`, regenerates the Codex catalog (`codex-shim generate` if already configured, or `codex-shim enable` on fresh installs), and starts the local loopback ACP bridge (`agent-bridge --codex-bridge start`).
 - **Non-destructive:** All existing `larp`, `codex_shim`, ChatGPT passthrough, and BYOK entries in `~/.codex-shim/models.json` and `~/.codex/config.toml` are preserved untouched (with `.bak-pre-agent-bridge` backups). Uninstalling (`agent-bridge --uninstall codex`) removes only `agent-bridge`-managed entries.
 - **Bidirectional:** Codex itself (`codex app-server`, preserving your `~/.codex/config.toml` and `codex-shim`/`larp` model catalog) is also exposed as the `codex-acp` provider inside OpenCode, Pi, and Claude Code.
+
+## Claude Code
+
+- **Automatic detection & safe skip:** The Ink CLI installer checks whether `claude` is installed on `PATH`. If `claude` is **not** installed, the installer skips Claude Code setup completely.
+- **Zero-settings-touch auto-load:** When `claude` is detected, `agent-bridge --install all` (or `--install claude`) preserves any existing `agent-bridge@agent-bridge` marketplace install without duplicating, or installs an auto-discovered skills-dir plugin at `~/.claude/skills/agent-bridge/` (`agent-bridge@skills-dir`). `~/.claude/settings.json` (and any local proxy API / custom `env` / `modelSettings`) is **never** modified.
 
 ## Structure
 

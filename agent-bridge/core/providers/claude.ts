@@ -29,7 +29,7 @@ const DEFAULT_WAITS = {
   loginStart: 30_000,
   loginFinish: 300_000,
   prompt: 1_800_000,
-  idle: 15 * 60_000,
+  idle: 60 * 60_000,
 }
 
 export type ClaudeLoginMethod = 'claudeai' | 'console' | 'sso'
@@ -62,6 +62,7 @@ export interface ClaudeProvider {
   listSessions(): SessionSummary[]
   closeSession(sessionId: string): Promise<boolean>
   closeAll(): Promise<void>
+  drainAll(): Promise<void>
 }
 
 interface CliOutput {
@@ -102,6 +103,7 @@ interface ActiveTurn {
   delegateHostPermissions?: boolean
   onEvent?: (event: TurnEvent) => void
   onPermission?: TurnRequest['onPermission']
+  touchActivity?: () => void
   resolve: (result: TurnResult) => void
   reject: (error: Error) => void
 }
@@ -113,6 +115,7 @@ interface ClaudeSession {
   child: ChildProcessWithoutNullStreams
   stderr: string[]
   closed: boolean
+  pendingClose?: boolean
   reqSeq: number
   controlWaiters: Map<string, ControlWaiter>
   model?: string
@@ -643,6 +646,7 @@ export function createClaudeProvider(options: ClaudeProviderOptions = {}): Claud
     }
 
     if (msg.type === 'control_request') {
+      session.activeTurn?.touchActivity?.()
       const requestId = typeof msg.request_id === 'string' ? msg.request_id : ''
       const req = asRecord(msg.request) ?? {}
       if (req.subtype === 'can_use_tool' && requestId) {
@@ -653,6 +657,7 @@ export function createClaudeProvider(options: ClaudeProviderOptions = {}): Claud
 
     const turn = session.activeTurn
     if (!turn) return
+    turn.touchActivity?.()
 
     if (msg.type === 'stream_event') {
       const ev = asRecord(msg.event)
@@ -987,13 +992,24 @@ export function createClaudeProvider(options: ClaudeProviderOptions = {}): Claud
     }
 
     let turnTimer: NodeJS.Timeout | undefined
+    let maxTimer: NodeJS.Timeout | undefined
     try {
       return await new Promise<TurnResult>((resolve, reject) => {
-        turnTimer = setTimeout(() => {
+        const armStallTimer = () => {
+          if (turnTimer) clearTimeout(turnTimer)
+          turnTimer = setTimeout(() => {
+            onAbort()
+            reject(new Error(`Claude Code turn received no activity for ${formatSeconds(waits.prompt)}`))
+          }, waits.prompt)
+          turnTimer.unref()
+        }
+        armStallTimer()
+        const hardCap = Math.max(waits.prompt * 4, 2 * 60 * 60_000)
+        maxTimer = setTimeout(() => {
           onAbort()
-          reject(new Error(`Claude Code turn timed out after ${formatSeconds(waits.prompt)}`))
-        }, waits.prompt)
-        turnTimer.unref()
+          reject(new Error(`Claude Code turn exceeded maximum duration of ${formatSeconds(hardCap)}`))
+        }, hardCap)
+        maxTimer.unref()
 
         session!.activeTurn = {
           text: '',
@@ -1005,6 +1021,7 @@ export function createClaudeProvider(options: ClaudeProviderOptions = {}): Claud
           ...(request.delegateHostPermissions ? { delegateHostPermissions: true } : {}),
           onEvent: request.onEvent,
           onPermission: request.onPermission,
+          touchActivity: armStallTimer,
           resolve,
           reject,
         }
@@ -1042,9 +1059,12 @@ export function createClaudeProvider(options: ClaudeProviderOptions = {}): Claud
       throw error
     } finally {
       if (turnTimer) clearTimeout(turnTimer)
+      if (maxTimer) clearTimeout(maxTimer)
       request.signal?.removeEventListener('abort', onAbort)
       session.activeTurn = undefined
-      if (sessions.has(session.bridgeSessionId) && !session.closed) {
+      if (session.pendingClose) {
+        void closeSession(session.bridgeSessionId)
+      } else if (sessions.has(session.bridgeSessionId) && !session.closed) {
         touchIdleTimer(session.bridgeSessionId)
       }
     }
@@ -1276,6 +1296,18 @@ export function createClaudeProvider(options: ClaudeProviderOptions = {}): Claud
     closeSession,
     async closeAll() {
       await Promise.all([resetLogin(), ...[...sessions.keys()].map((id) => closeSession(id))])
+    },
+    async drainAll() {
+      const idleIds: string[] = []
+      for (const [id, session] of sessions) {
+        if (session.activeTurn) {
+          session.pendingClose = true
+          clearIdleTimer(id)
+        } else {
+          idleIds.push(id)
+        }
+      }
+      await Promise.all([resetLogin(), ...idleIds.map((id) => closeSession(id))])
     },
   }
 }

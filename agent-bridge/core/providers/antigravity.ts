@@ -57,7 +57,7 @@ const DEFAULT_WAITS = {
   link: 30_000,
   signIn: 300_000,
   prompt: 1_800_000,
-  idle: 15 * 60_000,
+  idle: 60 * 60_000,
 }
 
 interface PendingSignIn {
@@ -88,6 +88,7 @@ export interface AntigravityProvider {
   listSessions(): SessionSummary[]
   closeSession(sessionId: string): Promise<boolean>
   closeAll(): Promise<void>
+  drainAll(): Promise<void>
 }
 
 /** Token files inside the isolated Antigravity ACP folder (never touches the user's main `agy` keyring/profile). */
@@ -563,6 +564,9 @@ export function createAntigravityProvider(options: AntigravityProviderOptions = 
     closeSession: pool.closeSession,
     async closeAll() {
       await Promise.all([resetLogin(), pool.closeAll()])
+    },
+    async drainAll() {
+      await Promise.all([resetLogin(), pool.drainAll()])
     },
   }
 }

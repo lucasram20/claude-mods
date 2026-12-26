@@ -245,6 +245,47 @@ test('cancels an active Kiro prompt via AbortSignal', async (context) => {
   assert.equal(result.stopReason, 'cancelled')
 })
 
+test('drainAll lets an active Kiro turn finish cleanly, resets stall timeout on activity, and answers -32601 on unsupported extensions', async (context) => {
+  const root = mkdtempSync(join(tmpdir(), 'agent-bridge-kiro-drain-'))
+  const stateDir = join(root, 'state')
+  const workspaceDir = join(root, 'workspace')
+  mkdirSync(stateDir, { recursive: true })
+  mkdirSync(workspaceDir, { recursive: true })
+
+  // Intentionally short 320ms stall window: __ACTIVE_STREAM__ runs ~560ms with chunks every 140ms.
+  const provider = createKiroProvider({
+    command: FAKE_KIRO,
+    env: { ...process.env, FAKE_KIRO_STATE_DIR: stateDir },
+    waits: { probe: 5_000, reply: 5_000, loginStart: 5_000, loginFinish: 5_000, prompt: 320, idle: 60_000 },
+  })
+  context.after(async () => {
+    await provider.closeAll()
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  const flow = await provider.loginStart()
+  assert.equal((await flow.wait).ok, true)
+
+  let drainedMidTurn = false
+  const result = await provider.runTurn({
+    prompt: '__ACTIVE_STREAM__',
+    cwd: workspaceDir,
+    permissionMode: 'host',
+    onEvent: (event) => {
+      if (event.type === 'thought' && !drainedMidTurn) {
+        drainedMidTurn = true
+        void provider.drainAll()
+      }
+    },
+  })
+  assert.equal(drainedMidTurn, true)
+  assert.equal(result.stopReason, 'end_turn')
+  assert.equal(result.text, 'stream-ok[ext=-32601]')
+  // Session auto-closes right after the active turn completes.
+  await new Promise((resolve) => setTimeout(resolve, 60))
+  assert.equal(provider.listSessions().length, 0)
+})
+
 test('prefers live _meta.kiro effort metadata and marks vision-capable Claude, GPT-5.6, Grok 4.7 and Kimi K3 models', () => {
   const sessionResult = {
     configOptions: [

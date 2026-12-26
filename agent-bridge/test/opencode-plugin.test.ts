@@ -19,6 +19,7 @@ import {
 } from '../opencode/index.ts'
 import { mapOpenCodePermissionAction } from '../opencode/bridge-ui.ts'
 import {
+  buildColdSessionPrompt,
   extractPromptContent,
   HEADER_AGENT_ID,
   HEADER_REQUEST_KIND,
@@ -673,4 +674,57 @@ test('never maps ACP stop reasons to OpenCode-fatal "other" finishReason', () =>
   assert.equal(mapAcpFinishReason('max_tokens').unified, 'length')
   assert.equal(mapAcpFinishReason('max_turn_requests').unified, 'length')
   assert.equal(mapAcpFinishReason('refusal').unified, 'content-filter')
+})
+
+test('builds bounded prior-conversation recap for cold OpenCode sessions and recovers transparently from closed warm sessions', async (context) => {
+  // Single-turn prompt needs no recap.
+  assert.equal(
+    buildColdSessionPrompt([{ role: 'user', content: [{ type: 'text', text: 'hello' }] }], 'hello'),
+    undefined,
+  )
+  // Multi-turn prompt builds a bounded recap so "continue please" retains prior context.
+  const recap = buildColdSessionPrompt(
+    [
+      { role: 'user', content: [{ type: 'text', text: 'Build hillside-house-dawn pixel art' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'Wrote DECISIONS.md and scene/kit.js' }] },
+      { role: 'user', content: [{ type: 'text', text: 'continue please' }] },
+    ],
+    'continue please',
+  )
+  assert.match(recap ?? '', /<previous_conversation_context>/)
+  assert.match(recap ?? '', /Wrote DECISIONS\.md and scene\/kit\.js/)
+  assert.match(recap ?? '', /continue please$/)
+
+  // Closing Kiro sessions mid-thread transparently recovers on the next OpenCode turn.
+  const { getRpc, getLanguageModel } = await setupOpenCode(context)
+  const rpc = getRpc()
+  await rpc.kiroLoginStart!({}, {})
+  await rpc.kiroLoginWait!({}, {})
+  const kiroModel = getLanguageModel(KIRO_SDK_PACKAGE, 'claude-sonnet-5.6')
+
+  const first = await kiroModel.doStream({
+    prompt: [{ role: 'user', content: [{ type: 'text', text: 'Turn 1' }] }],
+    headers: { [HEADER_SESSION_ID]: 'oc-recover-1', [HEADER_REQUEST_KIND]: 'primary', [HEADER_AGENT_ID]: 'build' },
+  })
+  await collectStream(first.stream)
+
+  // Simulate idle eviction / close of the warm Kiro session.
+  await rpc.closeSessions!({ provider: 'kiro' }, {})
+
+  // Next turn on the same OpenCode thread recovers automatically without throwing "is not active".
+  const second = await kiroModel.doStream({
+    prompt: [
+      { role: 'user', content: [{ type: 'text', text: 'Turn 1' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'Finished Turn 1' }] },
+      { role: 'user', content: [{ type: 'text', text: 'continue please' }] },
+    ],
+    headers: { [HEADER_SESSION_ID]: 'oc-recover-1', [HEADER_REQUEST_KIND]: 'primary', [HEADER_AGENT_ID]: 'build' },
+  })
+  const parts = await collectStream(second.stream)
+  const text = parts
+    .filter((p): p is Extract<LanguageModelV3StreamPart, { type: 'text-delta' }> => p.type === 'text-delta')
+    .map((p) => p.delta)
+    .join('')
+  assert.match(text, /Finished Turn 1/)
+  assert.match(text, /continue please/)
 })

@@ -17,7 +17,7 @@ import {
 
 declare const __AGENT_BRIDGE_CLI_VERSION__: string | undefined
 
-const VERSION = typeof __AGENT_BRIDGE_CLI_VERSION__ === 'string' ? __AGENT_BRIDGE_CLI_VERSION__ : '0.1.8'
+const VERSION = typeof __AGENT_BRIDGE_CLI_VERSION__ === 'string' ? __AGENT_BRIDGE_CLI_VERSION__ : '0.1.9'
 
 function printHelp(): void {
   process.stdout.write(
@@ -26,19 +26,19 @@ function printHelp(): void {
       '',
       'Usage:',
       '  agent-bridge                                Launch interactive Ink TUI installer',
-      '  agent-bridge --install [target]             Install for all | opencode | pi | codex (default: all)',
+      '  agent-bridge --install [target]             Install for all | opencode | pi | claude | codex (default: all)',
       '  agent-bridge --update [--force]             Detect installed host(s) & update only if newer',
-      '  agent-bridge --uninstall [target]           Remove from all | opencode | pi | codex (default: all)',
+      '  agent-bridge --uninstall [target]           Remove from all | opencode | pi | claude | codex (default: all)',
       '  agent-bridge --codex-bridge [start|stop|status|serve]',
       '                                              Manage local ACP bridge for codex-shim (127.0.0.1:18765)',
-      '  agent-bridge --status [--json]              Print detected OpenCode, Pi, Codex, agy, kiro & claude status',
+      '  agent-bridge --status [--json]              Print detected OpenCode, Pi, Claude Code, Codex, agy & kiro status',
       '  agent-bridge --version                      Show CLI version',
       '  agent-bridge --help                         Show this help',
       '',
       'Notes:',
-      '  • Installs ONLY Agent Bridge (agy-acp, kiro-acp, claude-acp & codex-acp) across OpenCode, Pi & Codex.',
-      '  • Codex setup auto-detects `codex` CLI: if Codex is not installed, Codex & codex-shim setup is skipped.',
-      `  • Using Antigravity & Kiro models inside Codex uses codex-shim (${CODEX_SHIM_REPO_URL}).`,
+      '  • Installs ONLY Agent Bridge across OpenCode, Pi, Claude Code & Codex.',
+      '  • Claude Code setup auto-detects `claude` CLI: skipped if absent; installs auto-discovered skills-dir plugin (never edits ~/.claude/settings.json).',
+      '  • Codex setup auto-detects `codex` CLI: skipped if absent; uses codex-shim (' + CODEX_SHIM_REPO_URL + ') while preserving larp/BYOK configs.',
       '  • Antigravity uses an isolated profile (~/.agent-bridge/antigravity) separate from your main agy CLI.',
       '  • Kiro, Claude Code, and Codex reuse your existing CLI logins & local proxy / codex-shim configs.',
       '',
@@ -48,8 +48,8 @@ function printHelp(): void {
 
 function parseTarget(raw: string | undefined): InstallTarget {
   if (!raw || raw.startsWith('-')) return 'all'
-  if (raw === 'all' || raw === 'opencode' || raw === 'pi' || raw === 'codex') return raw
-  throw new Error(`Invalid target "${raw}". Expected one of: all, opencode, pi, codex.`)
+  if (raw === 'all' || raw === 'opencode' || raw === 'pi' || raw === 'claude' || raw === 'codex') return raw
+  throw new Error(`Invalid target "${raw}". Expected one of: all, opencode, pi, claude, codex.`)
 }
 
 async function main(): Promise<void> {
@@ -121,6 +121,7 @@ async function main(): Promise<void> {
             `  Runtime dir:   ${env.runtimeDir} (${env.runtimeInstalled ? `present${env.runtimeVersion ? ` · v${env.runtimeVersion}` : ''}` : 'not installed'})`,
             `  OpenCode:      ${env.opencodeConfig.installed ? 'configured' : 'not configured'} (${env.opencodeConfig.configPath})`,
             `  Pi:            ${env.piConfig.installed ? 'configured' : 'not configured'} (${env.piConfig.configPath})`,
+            `  Claude host:   ${!env.claudeBin.installed ? 'claude CLI not installed (skipped)' : env.claudeConfig.installed ? `configured (${env.claudeConfig.installMode ?? 'plugin'} · ${env.claudeConfig.registeredPath ?? env.claudeConfig.configPath})` : `claude CLI v${env.claudeBin.version ?? '?'} detected · not configured`}`,
             `  Codex host:    ${!env.codexBin.installed ? 'codex CLI not installed (skipped)' : env.codexConfig.installed ? `configured via codex-shim (${env.codexBridgeRunning ? 'ACP bridge running' : 'ACP bridge stopped'})` : `codex CLI v${env.codexBin.version ?? '?'} detected · not configured`}`,
             `  Antigravity:   ${!auth.antigravity.installed ? 'not installed' : auth.antigravity.signedIn ? `signed in (isolated · ${auth.antigravity.models?.length ?? 0} models)` : 'signed out (isolated)'}`,
             `  Kiro:          ${!auth.kiro.installed ? 'not installed' : auth.kiro.signedIn ? `signed in (${auth.kiro.account ?? 'kiro-cli'} · ${auth.kiro.models?.length ?? 0} models)` : 'signed out'}`,
@@ -140,7 +141,9 @@ async function main(): Promise<void> {
     const force = args.includes('--force')
     const outcome = await updateInstalledAgentBridge(VERSION, paths, { force })
     if (outcome.status === 'not-installed') {
-      process.stdout.write('Agent Bridge is not yet configured in OpenCode, Pi, or Codex. Run `agent-bridge` or `agent-bridge --install`.\n')
+      process.stdout.write(
+        'Agent Bridge is not yet configured in OpenCode, Pi, Claude Code, or Codex. Run `agent-bridge` or `agent-bridge --install`.\n',
+      )
       return
     }
     if (outcome.status === 'up-to-date') {
@@ -159,6 +162,13 @@ async function main(): Promise<void> {
     }
     if (outcome.result?.pi) {
       process.stdout.write(`  Pi:       ${outcome.result.pi.configPath}\n`)
+    }
+    if (outcome.result?.claude) {
+      if (outcome.result.claude.skipped) {
+        process.stdout.write(`  Claude:   skipped (${outcome.result.claude.reason})\n`)
+      } else {
+        process.stdout.write(`  Claude:   ${outcome.result.claude.pluginDir} (${outcome.result.claude.mode})\n`)
+      }
     }
     if (outcome.result?.codex) {
       if (outcome.result.codex.skipped) {
@@ -182,6 +192,13 @@ async function main(): Promise<void> {
     process.stdout.write(`Installed Agent Bridge v${VERSION} (${target}) into ${res.runtimeDir}\n`)
     if (res.opencode) process.stdout.write(`  OpenCode: ${res.opencode.configPath}\n`)
     if (res.pi) process.stdout.write(`  Pi:       ${res.pi.configPath}\n`)
+    if (res.claude) {
+      if (res.claude.skipped) {
+        process.stdout.write(`  Claude:   skipped (${res.claude.reason})\n`)
+      } else {
+        process.stdout.write(`  Claude:   ${res.claude.pluginDir} (${res.claude.mode}; ~/.claude/settings.json untouched)\n`)
+      }
+    }
     if (res.codex) {
       if (res.codex.skipped) {
         process.stdout.write(`  Codex:    skipped (${res.codex.reason})\n`)
@@ -202,6 +219,10 @@ async function main(): Promise<void> {
     process.stdout.write(`Uninstalled Agent Bridge (${target}).\n`)
     if (res.opencode?.removed) process.stdout.write(`  Removed OpenCode entry: ${res.opencode.configPath}\n`)
     if (res.pi?.removed) process.stdout.write(`  Removed Pi entry:       ${res.pi.configPath}\n`)
+    if (res.claude?.removed) process.stdout.write(`  Removed Claude plugin:  ${res.claude.pluginDir}\n`)
+    else if (res.claude?.marketplaceManaged) {
+      process.stdout.write('  Claude marketplace plugin untouched (run `claude plugin uninstall agent-bridge@agent-bridge` if desired)\n')
+    }
     if (res.codex && (res.codex.removedMcp || res.codex.removedModels > 0)) {
       process.stdout.write(
         `  Removed Codex entries:  ${res.codex.removedModels} codex-shim models${res.codex.removedMcp ? ' + MCP block' : ''}\n`,

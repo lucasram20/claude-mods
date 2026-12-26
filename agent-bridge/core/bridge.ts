@@ -16,7 +16,7 @@ import {
   type TurnResult,
 } from './types.ts'
 
-export const BRIDGE_VERSION = '0.3.5'
+export const BRIDGE_VERSION = '0.3.6'
 
 export interface AgentBridgeOptions {
   antigravity?: AntigravityProviderOptions
@@ -32,6 +32,8 @@ export interface AgentBridge {
   readonly claude: ClaudeProvider
   readonly codex: CodexProvider
   closeAll(): Promise<void>
+  /** Closes idle sessions immediately while letting in-flight turns finish cleanly before closing. */
+  drainAll(): Promise<void>
 }
 
 export function createAgentBridge(options: AgentBridgeOptions = {}): AgentBridge {
@@ -47,6 +49,9 @@ export function createAgentBridge(options: AgentBridgeOptions = {}): AgentBridge
     codex,
     async closeAll() {
       await Promise.all([antigravity.closeAll(), kiro.closeAll(), claude.closeAll(), codex.closeAll()])
+    },
+    async drainAll() {
+      await Promise.all([antigravity.drainAll(), kiro.drainAll(), claude.drainAll(), codex.drainAll()])
     },
   }
 }

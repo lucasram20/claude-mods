@@ -5,8 +5,8 @@
 
 Interactive **TypeScript + Ink** installer & updater CLI for the unified **Agent Bridge** — installs, updates, and manages **Google Antigravity (isolated ACP)**, **Kiro (ACP v3)**, **Claude Code (`stream-json`)**, and **Codex (`codex app-server`)** across **OpenCode**, **Pi**, **Codex** (via [`codex-shim`](https://github.com/sybil-solutions/codex-shim)), and the unified **Claude Code MCP plugin** (`claude/`, `.claude-plugin/`, `hooks/`).
 
-> **Scope:** Installs and updates **only** Agent Bridge (`agy-acp`, `kiro-acp`, `claude-acp`, `codex-acp`, plus `codex-shim` integration when `codex` CLI is installed). `statusline`, `better-diff`, `~/.claude/settings.json`, and your existing `larp` / `codex_shim` models are never removed.
-> **Codex note:** Using Antigravity and Kiro ACP models inside Codex requires [`codex-shim`](https://github.com/sybil-solutions/codex-shim). The installer automatically detects whether `codex` CLI is installed — if `codex` is present, it sets up `codex-shim` and merges `agy-acp-*` / `kiro-acp-*` models safely; if `codex` is not installed, it skips Codex & `codex-shim` completely.
+> **Scope:** Installs and updates **only** Agent Bridge (`agy-acp`, `kiro-acp`, `claude-acp`, `codex-acp`, Claude Code skills-dir plugin when `claude` CLI is installed, and `codex-shim` integration when `codex` CLI is installed). `statusline`, `better-diff`, `~/.claude/settings.json`, and your existing `larp` / `codex_shim` models are never removed.
+> **Auto-skip:** Both **Claude Code** (`claude`) and **Codex** (`codex` + [`codex-shim`](https://github.com/sybil-solutions/codex-shim)) are auto-detected on `PATH` — if either CLI is not installed, its setup is skipped automatically.
 
 ## Quick Install & Update
 
@@ -45,9 +45,9 @@ Every platform installer script shows live step-by-step progress (`[1/4]`–`[4/
 | Command | Description |
 | --- | --- |
 | `agent-bridge` | Launch the interactive Ink TUI with live step-by-step environment checks, install/update wizard, isolated Antigravity / Kiro / Claude / Codex sign-in, disconnect, and uninstall |
-| `agent-bridge --install [all\|opencode\|pi\|codex]` | Non-interactive install: auto-discovered OpenCode plugin (`~/.config/opencode/plugins/agent-bridge/`), Pi settings backup/patch, and Codex `codex-shim` setup (auto-skipped if `codex` is not installed) |
-| `agent-bridge --update [--force]` | Detects installed OpenCode / Pi / Codex integration(s) and updates only if a newer version is available (skips if already up to date) |
-| `agent-bridge --uninstall [all\|opencode\|pi\|codex]` | Removes only Agent Bridge entries from OpenCode / Pi / Codex configs (preserves `larp` / `codex_shim`) |
+| `agent-bridge --install [all\|opencode\|pi\|claude\|codex]` | Non-interactive install: auto-discovered OpenCode plugin (`~/.config/opencode/plugins/agent-bridge/`), Pi settings backup/patch, auto-discovered Claude Code skills-dir plugin (auto-skipped if `claude` is absent; never edits `~/.claude/settings.json`), and Codex `codex-shim` setup (auto-skipped if `codex` is absent) |
+| `agent-bridge --update [--force]` | Detects installed OpenCode / Pi / Claude Code / Codex integration(s) and updates only if a newer version is available (skips if already up to date) |
+| `agent-bridge --uninstall [all\|opencode\|pi\|claude\|codex]` | Removes only Agent Bridge entries from OpenCode / Pi / Claude Code / Codex configs (preserves `~/.claude/settings.json`, `larp` & `codex_shim`) |
 | `agent-bridge --codex-bridge [start\|stop\|status\|serve]` | Starts, stops, checks, or runs in the foreground the local loopback ACP bridge (`127.0.0.1:18765/v1`) for `codex-shim` |
 | `agent-bridge --status [--json]` | Prints detected OpenCode, Pi, Codex (`codex-shim`), Antigravity, Kiro & Claude Code status and installed version |
 | `agent-bridge --version` | Prints installed CLI version |

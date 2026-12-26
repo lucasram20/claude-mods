@@ -27,7 +27,7 @@ const DEFAULT_WAITS = {
   loginStart: 30_000,
   loginFinish: 300_000,
   prompt: 1_800_000,
-  idle: 15 * 60_000,
+  idle: 60 * 60_000,
 }
 
 export interface CodexLoginOptions {
@@ -59,6 +59,7 @@ export interface CodexProvider {
   listSessions(): SessionSummary[]
   closeSession(sessionId: string): Promise<boolean>
   closeAll(): Promise<void>
+  drainAll(): Promise<void>
 }
 
 interface CliOutput {
@@ -78,6 +79,7 @@ interface ActiveCodexTurn {
   delegateHostPermissions?: boolean
   onEvent?: (event: TurnEvent) => void
   onPermission?: TurnRequest['onPermission']
+  touchActivity?: () => void
   resolve: (result: TurnResult) => void
   reject: (error: Error) => void
 }
@@ -94,6 +96,7 @@ interface CodexSession {
   createdAt: number
   lastUsedAt: number
   turns: number
+  pendingClose?: boolean
   activeTurn?: ActiveCodexTurn
 }
 
@@ -629,6 +632,7 @@ export function createCodexProvider(options: CodexProviderOptions = {}): CodexPr
     const payload = asRecord(params)
     if (!payload) return
     if (typeof payload.threadId === 'string' && payload.threadId !== session.nativeThreadId) return
+    turn.touchActivity?.()
 
     if (method === 'turn/started') {
       const turnRec = asRecord(payload.turn)
@@ -779,6 +783,7 @@ export function createCodexProvider(options: CodexProviderOptions = {}): CodexPr
   const handleServerRequest = async (session: CodexSession, method: string, params: unknown): Promise<unknown> => {
     const payload = asRecord(params) ?? {}
     const turn = session.activeTurn
+    turn?.touchActivity?.()
     const activeMode = turn?.permissionMode ?? session.permissionMode
 
     if (
@@ -1276,6 +1281,7 @@ export function createCodexProvider(options: CodexProviderOptions = {}): CodexPr
       }
 
       let turnTimer: NodeJS.Timeout | undefined
+      let maxTimer: NodeJS.Timeout | undefined
       try {
         return await new Promise<TurnResult>((resolve, reject) => {
           let settled = false
@@ -1290,11 +1296,21 @@ export function createCodexProvider(options: CodexProviderOptions = {}): CodexPr
             reject(error)
           }
 
-          turnTimer = setTimeout(() => {
+          const armStallTimer = () => {
+            if (turnTimer) clearTimeout(turnTimer)
+            turnTimer = setTimeout(() => {
+              onAbort()
+              finishReject(new Error(`Codex turn received no activity for ${formatSeconds(waits.prompt)}`))
+            }, waits.prompt)
+            turnTimer.unref()
+          }
+          armStallTimer()
+          const hardCap = Math.max(waits.prompt * 4, 2 * 60 * 60_000)
+          maxTimer = setTimeout(() => {
             onAbort()
-            finishReject(new Error(`Codex turn timed out after ${formatSeconds(waits.prompt)}`))
-          }, waits.prompt)
-          turnTimer.unref()
+            finishReject(new Error(`Codex turn exceeded maximum duration of ${formatSeconds(hardCap)}`))
+          }, hardCap)
+          maxTimer.unref()
 
           session.activeTurn = {
             text: '',
@@ -1305,6 +1321,7 @@ export function createCodexProvider(options: CodexProviderOptions = {}): CodexPr
             ...(request.delegateHostPermissions ? { delegateHostPermissions: true } : {}),
             onEvent: request.onEvent,
             onPermission: request.onPermission,
+            touchActivity: armStallTimer,
             resolve: finishResolve,
             reject: finishReject,
           }
@@ -1353,9 +1370,12 @@ export function createCodexProvider(options: CodexProviderOptions = {}): CodexPr
         throw error
       } finally {
         if (turnTimer) clearTimeout(turnTimer)
+        if (maxTimer) clearTimeout(maxTimer)
         request.signal?.removeEventListener('abort', onAbort)
         session.activeTurn = undefined
-        if (sessions.has(session.bridgeSessionId)) {
+        if (session.pendingClose) {
+          void closeSession(session.bridgeSessionId)
+        } else if (sessions.has(session.bridgeSessionId)) {
           touchIdleTimer(session.bridgeSessionId)
         }
       }
@@ -1388,6 +1408,19 @@ export function createCodexProvider(options: CodexProviderOptions = {}): CodexPr
 
     async closeAll() {
       await Promise.all([resetLogin(), ...[...sessions.keys()].map((id) => closeSession(id))])
+    },
+
+    async drainAll() {
+      const idleIds: string[] = []
+      for (const [id, session] of sessions) {
+        if (session.activeTurn) {
+          session.pendingClose = true
+          clearIdleTimer(id)
+        } else {
+          idleIds.push(id)
+        }
+      }
+      await Promise.all([resetLogin(), ...idleIds.map((id) => closeSession(id))])
     },
   }
 }

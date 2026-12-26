@@ -53,7 +53,8 @@ test('installs unified agent-bridge runtime (core/opencode/pi/claude) and safely
 
   const res = await installAgentBridge('all', paths, {
     reloadOpenCode: false,
-    version: '0.1.8',
+    version: '0.1.9',
+    claudeInstalledOverride: false,
     codexInstalledOverride: false,
   })
 
@@ -72,7 +73,9 @@ test('installs unified agent-bridge runtime (core/opencode/pi/claude) and safely
   assert.equal(existsSync(join(res.runtimeDir, 'better-diff')), false)
   assert.equal(existsSync(join(res.runtimeDir, 'server')), false)
 
-  // When codex CLI is not installed, Codex & codex-shim setup is skipped cleanly without creating ~/.codex or ~/.codex-shim.
+  // When claude or codex CLI is not installed, their setup is skipped cleanly without creating ~/.claude or ~/.codex.
+  assert.equal(res.claude?.skipped, true)
+  assert.equal(existsSync(paths.claudeSkillsPluginDir), false)
   assert.equal(res.codex?.skipped, true)
   assert.equal(existsSync(paths.codexConfigPath), false)
   assert.equal(existsSync(paths.codexShimModelsPath), false)
@@ -95,7 +98,11 @@ test('installs unified agent-bridge runtime (core/opencode/pi/claude) and safely
   assert.match(pi.packages[1]!, /\/runtime\/pi$/)
 
   // Re-installing is idempotent (no duplicate entries).
-  await installAgentBridge('all', paths, { reloadOpenCode: false, codexInstalledOverride: false })
+  await installAgentBridge('all', paths, {
+    reloadOpenCode: false,
+    claudeInstalledOverride: false,
+    codexInstalledOverride: false,
+  })
   const ocSecond = JSON.parse(readFileSync(paths.opencodeConfigPath, 'utf8')) as { plugins: string[] }
   const piSecond = JSON.parse(readFileSync(paths.piSettingsPath, 'utf8')) as { packages: string[] }
   assert.deepEqual(ocSecond.plugins, ['existing-plugin'])
@@ -140,7 +147,7 @@ test('migrates legacy opencode.json plugin entry to auto-discovered plugins/agen
   assert.equal(before.opencodeConfig.installMode, 'legacy-config')
 
   // Installing/updating migrates to auto-discovered directory plugin and strips legacy opencode.json entry.
-  const migrated = await updateInstalledAgentBridge('0.1.8', paths, { reloadOpenCode: false })
+  const migrated = await updateInstalledAgentBridge('0.1.9', paths, { reloadOpenCode: false })
   assert.equal(migrated.status, 'updated')
   assert.deepEqual(migrated.targets, ['opencode'])
   assert.equal(existsSync(join(paths.opencodePluginDir, 'package.json')), true)
@@ -158,12 +165,12 @@ test('migrates legacy opencode.json plugin entry to auto-discovered plugins/agen
   assert.equal(after.opencodeConfig.installMode, 'directory')
 
   // Explicit helper call also keeps package.json valid.
-  installOpenCodeAutoPlugin(paths.opencodePluginDir, join(paths.runtimeDir, 'opencode'), paths.opencodeConfigPath, '0.1.8')
+  installOpenCodeAutoPlugin(paths.opencodePluginDir, join(paths.runtimeDir, 'opencode'), paths.opencodeConfigPath, '0.1.9')
   const manifest = JSON.parse(readFileSync(join(paths.opencodePluginDir, 'package.json'), 'utf8')) as {
     version: string
     exports: Record<string, string>
   }
-  assert.equal(manifest.version, '0.1.8')
+  assert.equal(manifest.version, '0.1.9')
   assert.equal(manifest.exports['.'], './index.ts')
   assert.equal(manifest.exports['./tui'], './tui.ts')
 })
@@ -255,7 +262,7 @@ test('installs Codex via codex-shim when codex CLI is detected, preserves larp/c
   )
 
   const res = await installAgentBridge('codex', paths, {
-    version: '0.1.8',
+    version: '0.1.9',
     codexInstalledOverride: true,
     skipExternalTools: true,
     antigravityModels: [
@@ -297,6 +304,52 @@ test('installs Codex via codex-shim when codex CLI is detected, preserves larp/c
   assert.match(tomlAfter, /model = "larp-custom-openai-daybreak-red"/)
   assert.match(tomlAfter, /\[model_providers\.larp\]/)
   assert.equal(tomlAfter.includes('[mcp_servers.agent-bridge]'), false)
+})
+
+test('installs Claude Code auto-discovered skills-dir plugin without touching ~/.claude/settings.json and preserves existing marketplace installs', async (context) => {
+  const { paths } = makeSandbox(context)
+  const claudeSettingsPath = join(paths.homeDir, '.claude', 'settings.json')
+  mkdirSync(join(paths.homeDir, '.claude'), { recursive: true })
+  const originalSettings = JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:47823' } }, null, 2)
+  writeFileSync(claudeSettingsPath, originalSettings, 'utf8')
+
+  // 1. Fresh Claude Code user -> installs into ~/.claude/skills/agent-bridge/ without editing settings.json.
+  const installed = await installAgentBridge('claude', paths, {
+    version: '0.1.9',
+    claudeInstalledOverride: true,
+  })
+  assert.equal(installed.claude?.skipped, false)
+  assert.equal(installed.claude?.mode, 'skills-dir')
+  assert.equal(existsSync(join(paths.claudeSkillsPluginDir, '.claude-plugin', 'plugin.json')), true)
+  assert.equal(existsSync(join(paths.claudeSkillsPluginDir, 'hooks', 'register.ts')), true)
+  assert.equal(existsSync(join(paths.claudeSkillsPluginDir, 'claude', 'main.ts')), true)
+  assert.equal(readFileSync(claudeSettingsPath, 'utf8'), originalSettings)
+  assert.equal(inspectHostConfigs(paths).claudeConfig.installed, true)
+  assert.equal(inspectHostConfigs(paths).claudeConfig.installMode, 'skills-dir')
+
+  // Uninstalling removes ONLY ~/.claude/skills/agent-bridge/ and keeps settings.json intact.
+  const un = await uninstallAgentBridge('claude', paths)
+  assert.equal(un.claude?.removed, true)
+  assert.equal(existsSync(paths.claudeSkillsPluginDir), false)
+  assert.equal(readFileSync(claudeSettingsPath, 'utf8'), originalSettings)
+
+  // 2. Existing marketplace install -> preserved without duplicating into ~/.claude/skills/agent-bridge/.
+  mkdirSync(join(paths.homeDir, '.claude', 'plugins'), { recursive: true })
+  writeFileSync(
+    paths.claudeInstalledPluginsPath,
+    JSON.stringify({
+      plugins: { 'agent-bridge@agent-bridge': [{ scope: 'user', installPath: '/repo/agent-bridge' }] },
+    }),
+    'utf8',
+  )
+  const existing = await installAgentBridge('claude', paths, {
+    version: '0.1.9',
+    claudeInstalledOverride: true,
+  })
+  assert.equal(existing.claude?.skipped, false)
+  assert.equal(existing.claude?.mode, 'marketplace')
+  assert.equal(existsSync(paths.claudeSkillsPluginDir), false)
+  assert.equal(readFileSync(claudeSettingsPath, 'utf8'), originalSettings)
 })
 
 test('bootstrap install scripts have no UTF-8 BOM (prevents PowerShell irm|iex hang) and clean line endings', () => {

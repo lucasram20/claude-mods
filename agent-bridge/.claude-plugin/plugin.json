@@ -1,6 +1,6 @@
 {
   "name": "agent-bridge",
-  "version": "0.3.5",
+  "version": "0.3.6",
   "description": "Unified ACP bridge for Google Antigravity (isolated profile) and Kiro (ACP v3) powered by core/ — shares state with OpenCode and Pi without touching ~/.claude/settings.json",
   "mcpServers": {
     "agent-bridge": { "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/claude/main.ts"] }

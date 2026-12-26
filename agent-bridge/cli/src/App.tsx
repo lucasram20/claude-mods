@@ -126,6 +126,7 @@ export function App({ version }: AppProps) {
     const hostList = [
       ...(configs.opencodeConfig.installed ? ['OpenCode'] : []),
       ...(configs.piConfig.installed ? ['Pi'] : []),
+      ...(configs.claudeConfig.installed ? ['Claude Code'] : []),
       ...(configs.codexConfig.installed ? ['Codex'] : []),
     ]
     return {
@@ -133,8 +134,8 @@ export function App({ version }: AppProps) {
         state: 'loading',
         detail:
           hostList.length > 0
-            ? `Detected ${hostList.join(' & ')}${stamped ? ` (v${stamped})` : ''} — checking CLI binaries...`
-            : 'Checking OpenCode, Pi & Codex CLIs...',
+            ? `Detected ${hostList.join(', ')}${stamped ? ` (v${stamped})` : ''} — checking CLI binaries...`
+            : 'Checking OpenCode, Pi, Claude Code & Codex CLIs...',
       },
       release: { state: 'loading', detail: 'Checking latest GitHub release...' },
       agy: { state: 'loading', detail: 'Checking isolated Antigravity CLI profile...' },
@@ -162,6 +163,7 @@ export function App({ version }: AppProps) {
       const installedHosts = [
         ...(nextEnv.opencodeConfig.installed ? ['OpenCode'] : []),
         ...(nextEnv.piConfig.installed ? ['Pi'] : []),
+        ...(nextEnv.claudeConfig.installed ? ['Claude Code'] : []),
         ...(nextEnv.codexConfig.installed ? ['Codex'] : []),
       ]
       setSteps((prev) => ({
@@ -170,8 +172,8 @@ export function App({ version }: AppProps) {
           state: 'done',
           detail:
             installedHosts.length > 0
-              ? `Installed in ${installedHosts.join(' & ')}${nextEnv.runtimeVersion ? ` (v${nextEnv.runtimeVersion})` : ''}`
-              : 'Not yet configured in OpenCode, Pi, or Codex',
+              ? `Installed in ${installedHosts.join(', ')}${nextEnv.runtimeVersion ? ` (v${nextEnv.runtimeVersion})` : ''}`
+              : 'Not yet configured in OpenCode, Pi, Claude Code, or Codex',
         },
       }))
       return nextEnv
@@ -301,6 +303,14 @@ export function App({ version }: AppProps) {
               ...(res.pi.backupPath ? [`  Backup: ${res.pi.backupPath}`] : []),
             ]
           : []),
+        ...(res.claude
+          ? res.claude.skipped
+            ? [`Claude Code skipped: ${res.claude.reason}`]
+            : [
+                `Claude Code plugin configured (${res.claude.mode}): ${res.claude.pluginDir}`,
+                '  ~/.claude/settings.json untouched (local proxy & env preserved)',
+              ]
+          : []),
         ...(res.codex
           ? res.codex.skipped
             ? [`Codex skipped: ${res.codex.reason}`]
@@ -317,7 +327,7 @@ export function App({ version }: AppProps) {
         '  • In OpenCode: run /agy-login, /kiro-login, /claude-login, or /codex-login, then pick models in /models',
         '  • In Pi: run /agy-login, /kiro-login, /claude-login, or /codex-login, pick models in /model, and Shift+Tab for effort',
         '  • In Codex: select Antigravity / Kiro ACP models via codex-shim (requires `codex-shim start` + `agent-bridge --codex-bridge start`)',
-        '  • In Claude Code: run `claude --plugin-dir ~/.agent-bridge/runtime` (leaves ~/.claude/settings.json untouched)',
+        '  • In Claude Code: restart Claude Code to auto-load `agent-bridge@skills-dir` (zero-token `/agy-login`, `/kiro-login`, `/codex-login`; ~/.claude/settings.json untouched)',
         '  • Disconnect anytime via /agy-logout, /kiro-logout, /claude-logout, /codex-logout, or this installer CLI',
       ]
       setScreen({ id: 'result', title: `Agent Bridge v${version} Ready`, tone: 'success', lines })
@@ -385,6 +395,22 @@ export function App({ version }: AppProps) {
           res.pi.removed
             ? `Removed Agent Bridge from Pi (${res.pi.configPath})`
             : `Agent Bridge was not registered in Pi (${res.pi.configPath})`,
+        )
+      }
+      if (res.claude) {
+        lines.push(
+          res.claude.removed
+            ? `Removed Claude Code skills-dir plugin (${res.claude.pluginDir})`
+            : res.claude.marketplaceManaged
+              ? 'Claude Code marketplace plugin left untouched (run `claude plugin uninstall agent-bridge@agent-bridge` if desired)'
+              : `Agent Bridge skills-dir plugin was not installed (${res.claude.pluginDir})`,
+        )
+      }
+      if (res.codex) {
+        lines.push(
+          res.codex.removedMcp || res.codex.removedModels > 0
+            ? `Removed Codex entries (${res.codex.removedModels} codex-shim models${res.codex.removedMcp ? ' + MCP block' : ''})`
+            : 'Agent Bridge was not registered in Codex / codex-shim',
         )
       }
       if (res.runtimeRemoved) {
@@ -630,7 +656,10 @@ export function App({ version }: AppProps) {
   }
 
   const installedAnyHost = Boolean(
-    env?.opencodeConfig.installed || env?.piConfig.installed || env?.codexConfig.installed,
+    env?.opencodeConfig.installed ||
+      env?.piConfig.installed ||
+      env?.claudeConfig.installed ||
+      env?.codexConfig.installed,
   )
   const runtimeVer = env?.runtimeVersion ?? env?.installedVersion
   const runtimeOutdated = installedAnyHost && (!runtimeVer || compareSemver(runtimeVer, version) < 0)
@@ -768,6 +797,17 @@ export function App({ version }: AppProps) {
             }
           />
           <StatusRow
+            label="Claude Code Host"
+            ok={env.claudeConfig.installed}
+            detail={
+              !env.claudeBin.installed
+                ? 'Claude CLI not found on PATH (will be skipped)'
+                : env.claudeConfig.installed
+                  ? `configured (${env.claudeConfig.installMode ?? 'plugin'} · settings.json untouched)`
+                  : `Claude CLI v${env.claudeBin.version ?? '?'} detected · not configured`
+            }
+          />
+          <StatusRow
             label="Codex (codex-shim)"
             ok={env.codexConfig.installed}
             detail={
@@ -823,12 +863,18 @@ export function App({ version }: AppProps) {
               <SelectMenu<InstallTarget | 'back'>
                 options={[
                   {
-                    label: 'OpenCode + Pi + Codex if installed (Recommended)',
+                    label: 'All detected hosts: OpenCode + Pi + Claude Code + Codex (Recommended)',
                     value: 'all',
-                    hint: 'Installs plugins from ~/.agent-bridge/runtime; skips Codex if `codex` is absent',
+                    hint: 'Auto-skips Claude Code / Codex if their CLI is not installed',
                   },
                   { label: 'OpenCode only', value: 'opencode', hint: paths.opencodeConfigPath },
                   { label: 'Pi only', value: 'pi', hint: paths.piSettingsPath },
+                  {
+                    label: 'Claude Code only (auto-discovered skills-dir plugin)',
+                    value: 'claude',
+                    hint: env?.claudeBin.installed ? paths.claudeSkillsPluginDir : 'claude CLI not detected',
+                    disabled: !env?.claudeBin.installed,
+                  },
                   {
                     label: 'Codex only (via codex-shim)',
                     value: 'codex',
@@ -856,6 +902,7 @@ export function App({ version }: AppProps) {
                   { label: 'All hosts (+ remove runtime)', value: 'all' },
                   { label: 'OpenCode only', value: 'opencode' },
                   { label: 'Pi only', value: 'pi' },
+                  { label: 'Claude Code only (skills-dir plugin)', value: 'claude' },
                   { label: 'Codex only (codex-shim models + MCP block)', value: 'codex' },
                   { label: '← Back', value: 'back' },
                 ]}

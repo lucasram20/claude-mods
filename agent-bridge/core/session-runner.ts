@@ -39,6 +39,8 @@ export interface ManagedSession {
   createdAt: number
   lastUsedAt: number
   turns: number
+  /** Set by `drainAll()` (e.g. plugin reload) so active turns finish cleanly before the session closes. */
+  pendingClose?: boolean
   activeTurn?: ActiveTurnState
 }
 
@@ -635,7 +637,9 @@ export function createSessionPool(options: SessionPoolOptions) {
         if (method === 'session/request_permission' && created) {
           return handlePermissionRequest(created, params)
         }
-        throw new Error(`Unsupported ACP client request: ${method}`)
+        const err = new Error(`Unsupported ACP client request: ${method}`) as Error & { code: number }
+        err.code = -32601
+        throw err
       },
     })
 
@@ -725,6 +729,8 @@ export function createSessionPool(options: SessionPoolOptions) {
           prompt: promptBlocks,
         },
         options.promptTimeoutMs,
+        // Activity-resettable stall timeout: active multi-tool turns keep running past 30m while true stalls still time out.
+        { resetOnActivity: true, maxTotalMs: Math.max(options.promptTimeoutMs * 4, 2 * 60 * 60_000) },
       )
       if (reply.error) {
         throw new Error(`${options.provider} answered "${reply.error.message}" (code ${reply.error.code}).`)
@@ -758,7 +764,9 @@ export function createSessionPool(options: SessionPoolOptions) {
       if (cancelRetryTimer) clearTimeout(cancelRetryTimer)
       request.signal?.removeEventListener('abort', onAbort)
       session.activeTurn = undefined
-      if (sessions.has(session.bridgeSessionId)) {
+      if (session.pendingClose) {
+        void closeSession(session.bridgeSessionId)
+      } else if (sessions.has(session.bridgeSessionId)) {
         touchIdleTimer(session.bridgeSessionId)
       }
     }
@@ -793,5 +801,23 @@ export function createSessionPool(options: SessionPoolOptions) {
     await Promise.all(ids.map((id) => closeSession(id)))
   }
 
-  return { runTurn, listSessions, closeSession, closeAll }
+  /**
+   * Gracefully closes all idle sessions immediately while deferring close of any session
+   * currently executing an active turn until that turn finishes. Prevents host plugin reloads
+   * (e.g. OpenCode plugin reconciliation) from killing live Kiro/Antigravity turns mid-flight.
+   */
+  const drainAll = async (): Promise<void> => {
+    const idleIds: string[] = []
+    for (const [id, session] of sessions) {
+      if (session.activeTurn) {
+        session.pendingClose = true
+        clearIdleTimer(id)
+      } else {
+        idleIds.push(id)
+      }
+    }
+    await Promise.all(idleIds.map((id) => closeSession(id)))
+  }
+
+  return { runTurn, listSessions, closeSession, closeAll, drainAll }
 }

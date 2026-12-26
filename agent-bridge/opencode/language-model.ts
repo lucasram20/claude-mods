@@ -32,6 +32,8 @@ export interface AcpLanguageModelRunner {
     provider: ProviderId
     modelId: string
     prompt: string
+    /** Optional prior-conversation recap used only when starting a cold ACP session mid-thread. */
+    coldPrompt?: string
     images?: readonly PromptImage[]
     effort?: string
     openCodeSessionId?: string
@@ -166,6 +168,45 @@ export function extractPromptText(prompt: LanguageModelV3Prompt, includeSystem: 
   return extractPromptContent(prompt, includeSystem).text
 }
 
+const MAX_COLD_RECAP_CHARS = 12_000
+
+/**
+ * Builds a bounded recap of prior user/assistant turns when a brand-new ACP session starts
+ * mid-conversation (e.g. after `opencode --continue`, plugin reload, or idle eviction),
+ * so short follow-ups like `"continue please"` keep full conversation context.
+ */
+export function buildColdSessionPrompt(prompt: LanguageModelV3Prompt, latestUserText: string): string | undefined {
+  const turns: { role: 'user' | 'assistant'; text: string }[] = []
+  for (const message of prompt) {
+    if (message.role !== 'user' && message.role !== 'assistant') continue
+    const pieces: string[] = []
+    for (const part of message.content) {
+      if (part.type === 'text' && part.text.trim()) {
+        pieces.push(part.text.trim())
+      }
+    }
+    const text = pieces.join('\n').trim()
+    if (text) turns.push({ role: message.role, text })
+  }
+  // Only build a recap when there is at least one earlier message before the latest user turn.
+  if (turns.length < 2) return undefined
+  const prior = turns.slice(0, -1).slice(-8)
+  const lines: string[] = [
+    '<previous_conversation_context>',
+    'This ACP session was freshly opened on an existing conversation. Here is the recent conversation history before the latest user message:',
+  ]
+  let used = 0
+  for (const item of prior) {
+    const snippet = item.text.length > 2_000 ? `${item.text.slice(0, 2_000)}…` : item.text
+    const entry = `${item.role === 'user' ? 'User' : 'Assistant'}: ${snippet}`
+    if (used + entry.length > MAX_COLD_RECAP_CHARS) break
+    lines.push(entry)
+    used += entry.length
+  }
+  lines.push('</previous_conversation_context>', '', latestUserText)
+  return lines.join('\n')
+}
+
 function readEffortOption(
   providerOptions: LanguageModelV3CallOptions['providerOptions'],
   providerId: string,
@@ -221,6 +262,7 @@ export function createAcpLanguageModel(config: AcpLanguageModelOptions): Languag
       const kind = headers[HEADER_REQUEST_KIND] ?? 'primary'
       const effort = readEffortOption(options.providerOptions, config.providerId)
       const { text: promptText, images } = extractPromptContent(options.prompt, kind !== 'primary')
+      const coldPrompt = kind === 'primary' ? buildColdSessionPrompt(options.prompt, promptText) : undefined
 
       let cancelled = false
       let task: Promise<void> | undefined
@@ -365,6 +407,7 @@ export function createAcpLanguageModel(config: AcpLanguageModelOptions): Languag
               provider: config.provider,
               modelId: config.modelId,
               prompt: promptText,
+              ...(coldPrompt ? { coldPrompt } : {}),
               ...(images.length > 0 ? { images } : {}),
               ...(effort ? { effort } : {}),
               ...(openCodeSessionId ? { openCodeSessionId } : {}),

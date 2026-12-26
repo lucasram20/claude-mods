@@ -124,7 +124,7 @@ const DEFAULT_WAITS = {
   loginStart: 30_000,
   loginFinish: 300_000,
   prompt: 1_800_000,
-  idle: 15 * 60_000,
+  idle: 60 * 60_000,
 }
 
 export interface KiroLoginOptions {
@@ -157,6 +157,7 @@ export interface KiroProvider {
   listSessions(): SessionSummary[]
   closeSession(sessionId: string): Promise<boolean>
   closeAll(): Promise<void>
+  drainAll(): Promise<void>
 }
 
 interface CliOutput {
@@ -708,6 +709,9 @@ export function createKiroProvider(options: KiroProviderOptions = {}): KiroProvi
     closeSession: pool.closeSession,
     async closeAll() {
       await Promise.all([resetLogin(), pool.closeAll()])
+    },
+    async drainAll() {
+      await Promise.all([resetLogin(), pool.drainAll()])
     },
   }
 }

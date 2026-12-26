@@ -4,7 +4,14 @@ import { openInBrowser } from '../core/profile.ts'
 import type { ClaudeLoginFlow, ClaudeLoginMethod } from '../core/providers/claude.ts'
 import type { CodexLoginFlow } from '../core/providers/codex.ts'
 import type { KiroLoginFlow } from '../core/providers/kiro.ts'
-import { isPermissionMode, type ModelOption, type PermissionMode, type ProviderId, type ProviderStatus } from '../core/types.ts'
+import {
+  isPermissionMode,
+  type ModelOption,
+  type PermissionMode,
+  type ProviderId,
+  type ProviderStatus,
+  type TurnResult,
+} from '../core/types.ts'
 import { createOpenCodePermissionHandler, type OpenCodePermissionBridgeHost } from './bridge-ui.ts'
 import {
   createAcpLanguageModel,
@@ -241,6 +248,7 @@ export function createOpenCodePlugin(pluginOptions: OpenCodeBridgePluginOptions 
           provider,
           modelId,
           prompt,
+          coldPrompt,
           images,
           effort,
           openCodeSessionId,
@@ -262,22 +270,37 @@ export function createOpenCodePlugin(pluginOptions: OpenCodeBridgePluginOptions 
               : prefs.permissionMode
           const typedSessionId = openCodeSessionId as SessionID | undefined
           const delegateHostPermissions = isPrimary && permissionMode === 'host' && Boolean(typedSessionId)
+          const permissionHandler = createOpenCodePermissionHandler(makePermissionHost(typedSessionId), { signal })
 
-          try {
-            const result = await target.runTurn({
-              prompt,
+          const executeTurn = (sessionId: string | undefined) =>
+            target.runTurn({
+              prompt: !sessionId && coldPrompt ? coldPrompt : prompt,
               ...(images && images.length > 0 ? { images } : {}),
               cwd: defaultCwd(),
               model: modelId,
               ...(effort ? { effort } : {}),
               ...(provider === 'kiro' && prefs.kiroAgent ? { agent: prefs.kiroAgent } : {}),
-              ...(existingSessionId ? { sessionId: existingSessionId } : {}),
+              ...(sessionId ? { sessionId } : {}),
               permissionMode,
               ...(delegateHostPermissions ? { delegateHostPermissions: true } : {}),
               signal,
               onEvent,
-              onPermission: createOpenCodePermissionHandler(makePermissionHost(typedSessionId), { signal }),
+              onPermission: permissionHandler,
             })
+
+          try {
+            let result: TurnResult
+            try {
+              result = await executeTurn(existingSessionId)
+            } catch (error) {
+              // Transparently recover if a warm session expired/exited between turns.
+              if (existingSessionId && /is not active/i.test((error as Error).message) && !signal.aborted) {
+                if (key && boundSessions.get(key) === existingSessionId) boundSessions.delete(key)
+                result = await executeTurn(undefined)
+              } else {
+                throw error
+              }
+            }
             if (key) {
               boundSessions.set(key, result.sessionId)
             } else {
@@ -739,7 +762,8 @@ export function createOpenCodePlugin(pluginOptions: OpenCodeBridgePluginOptions 
 
       return async () => {
         await rpcRegistration.dispose().catch(() => undefined)
-        await bridge.closeAll()
+        // Drain gracefully so OpenCode plugin reconciliation / reload never aborts an active ACP turn mid-flight.
+        await bridge.drainAll()
       }
     },
   })

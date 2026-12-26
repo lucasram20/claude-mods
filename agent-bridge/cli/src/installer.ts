@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -16,7 +16,7 @@ import {
 } from '../../codex/models.ts'
 import { DEFAULT_CODEX_BRIDGE_HOST, DEFAULT_CODEX_BRIDGE_PORT } from '../../codex/server.ts'
 
-export type InstallTarget = 'all' | 'opencode' | 'pi' | 'codex'
+export type InstallTarget = 'all' | 'opencode' | 'pi' | 'claude' | 'codex'
 
 export const CODEX_SHIM_REPO_URL = 'https://github.com/sybil-solutions/codex-shim'
 
@@ -30,8 +30,8 @@ export interface HostConfigState {
   configExists: boolean
   installed: boolean
   registeredPath?: string
-  /** OpenCode install strategy: auto-discovered `~/.config/opencode/plugins/agent-bridge` vs legacy `opencode.json`. */
-  installMode?: 'directory' | 'legacy-config'
+  /** Host install strategy (OpenCode: auto-discovered dir vs legacy opencode.json; Claude: skills-dir vs marketplace). */
+  installMode?: 'directory' | 'legacy-config' | 'skills-dir' | 'marketplace'
 }
 
 export interface VersionStamp {
@@ -63,6 +63,7 @@ export interface EnvironmentReport {
   codexShimBin: BinaryCheck
   opencodeConfig: HostConfigState
   piConfig: HostConfigState
+  claudeConfig: HostConfigState
   codexConfig: HostConfigState
   codexBridgeRunning: boolean
 }
@@ -71,8 +72,15 @@ export interface UpdateCheckOutcome {
   status: 'not-installed' | 'up-to-date' | 'updated'
   previousVersion?: string
   currentVersion: string
-  targets: ('opencode' | 'pi' | 'codex')[]
+  targets: ('opencode' | 'pi' | 'claude' | 'codex')[]
   result?: InstallResult
+}
+
+export interface ClaudeInstallReport {
+  skipped?: boolean
+  reason?: string
+  pluginDir?: string
+  mode?: 'skills-dir' | 'marketplace'
 }
 
 export interface CodexInstallReport {
@@ -92,6 +100,7 @@ export interface InstallResult {
   runtimeDir: string
   opencode?: { configPath: string; pluginPath: string; backupPath?: string; reloaded: boolean }
   pi?: { configPath: string; packagePath: string; backupPath?: string }
+  claude?: ClaudeInstallReport
   codex?: CodexInstallReport
   warnings: string[]
 }
@@ -99,6 +108,7 @@ export interface InstallResult {
 export interface UninstallResult {
   opencode?: { configPath: string; removed: boolean; reloaded: boolean }
   pi?: { configPath: string; removed: boolean }
+  claude?: { pluginDir: string; removed: boolean; marketplaceManaged?: boolean }
   codex?: {
     configPath: string
     modelsJsonPath: string
@@ -117,6 +127,8 @@ export interface InstallerPaths {
   opencodeConfigPath: string
   opencodePluginDir: string
   piSettingsPath: string
+  claudeSkillsPluginDir: string
+  claudeInstalledPluginsPath: string
   codexConfigPath: string
   codexShimModelsPath: string
   codexBridgePidPath: string
@@ -140,6 +152,9 @@ export function resolveInstallerPaths(env: NodeJS.ProcessEnv = process.env, home
     ? resolve(env.PI_CODING_AGENT_DIR.trim())
     : join(home, '.pi', 'agent')
   const piSettingsPath = join(piDir, 'settings.json')
+  const claudeDir = env.CLAUDE_CONFIG_DIR?.trim() ? resolve(env.CLAUDE_CONFIG_DIR.trim()) : join(home, '.claude')
+  const claudeSkillsPluginDir = join(claudeDir, 'skills', 'agent-bridge')
+  const claudeInstalledPluginsPath = join(claudeDir, 'plugins', 'installed_plugins.json')
   const codexDir = env.CODEX_HOME?.trim() ? resolve(env.CODEX_HOME.trim()) : join(home, '.codex')
   const codexConfigPath = join(codexDir, 'config.toml')
   const codexShimModelsPath = join(home, '.codex-shim', 'models.json')
@@ -152,6 +167,8 @@ export function resolveInstallerPaths(env: NodeJS.ProcessEnv = process.env, home
     opencodeConfigPath,
     opencodePluginDir,
     piSettingsPath,
+    claudeSkillsPluginDir,
+    claudeInstalledPluginsPath,
     codexConfigPath,
     codexShimModelsPath,
     codexBridgePidPath,
@@ -276,6 +293,7 @@ function ensureBackup(filePath: string): string | undefined {
 export function inspectHostConfigs(paths: InstallerPaths): {
   opencodeConfig: HostConfigState
   piConfig: HostConfigState
+  claudeConfig: HostConfigState
   codexConfig: HostConfigState
 } {
   const inspectOpenCode = (): HostConfigState => {
@@ -333,6 +351,47 @@ export function inspectHostConfigs(paths: InstallerPaths): {
     }
   }
 
+  const inspectClaude = (): HostConfigState => {
+    const skillsManifest = join(paths.claudeSkillsPluginDir, '.claude-plugin', 'plugin.json')
+    if (existsSync(skillsManifest)) {
+      return {
+        configPath: paths.claudeSkillsPluginDir,
+        configExists: true,
+        installed: true,
+        registeredPath: normalizeConfigPath(resolve(paths.claudeSkillsPluginDir)),
+        installMode: 'skills-dir',
+      }
+    }
+    if (existsSync(paths.claudeInstalledPluginsPath)) {
+      try {
+        const parsed = readJsonObject(paths.claudeInstalledPluginsPath)
+        const plugins = parsed.plugins as Record<string, unknown> | undefined
+        const entry = plugins?.['agent-bridge@agent-bridge']
+        if (Array.isArray(entry) && entry.length > 0) {
+          const first = entry[0] as { installPath?: unknown } | undefined
+          const registeredPath =
+            typeof first?.installPath === 'string' && first.installPath.trim()
+              ? normalizeConfigPath(first.installPath)
+              : normalizeConfigPath(paths.claudeInstalledPluginsPath)
+          return {
+            configPath: paths.claudeInstalledPluginsPath,
+            configExists: true,
+            installed: true,
+            registeredPath,
+            installMode: 'marketplace',
+          }
+        }
+      } catch {
+        // Ignore unreadable installed_plugins.json.
+      }
+    }
+    return {
+      configPath: paths.claudeSkillsPluginDir,
+      configExists: existsSync(paths.claudeInstalledPluginsPath),
+      installed: false,
+    }
+  }
+
   const inspectCodex = (): HostConfigState => {
     const hasModels = hasManagedCodexShimModels(paths.codexShimModelsPath)
     const hasMcp = hasManagedCodexMcpConfig(paths.codexConfigPath)
@@ -348,6 +407,7 @@ export function inspectHostConfigs(paths: InstallerPaths): {
   return {
     opencodeConfig: inspectOpenCode(),
     piConfig: inspectPi(),
+    claudeConfig: inspectClaude(),
     codexConfig: inspectCodex(),
   }
 }
@@ -544,7 +604,7 @@ export async function inspectEnvironment(
       checkCodexBridgeHealth(),
     ])
   const codexShimBin: BinaryCheck = { installed: codexShimHelp.ok }
-  const { opencodeConfig, piConfig, codexConfig } = inspectHostConfigs(paths)
+  const { opencodeConfig, piConfig, claudeConfig, codexConfig } = inspectHostConfigs(paths)
   const runtimeInstalled =
     existsSync(join(paths.runtimeDir, 'core', 'bridge.ts')) &&
     existsSync(join(paths.runtimeDir, 'opencode', 'package.json')) &&
@@ -569,8 +629,35 @@ export async function inspectEnvironment(
     codexShimBin,
     opencodeConfig,
     piConfig,
+    claudeConfig,
     codexConfig,
     codexBridgeRunning,
+  }
+}
+
+/** Recursively syncs `srcDir` into `dstDir` while leaving byte-identical files untouched (prevents watcher churn). */
+function syncDirIncrementally(srcDir: string, dstDir: string): void {
+  mkdirSync(dstDir, { recursive: true })
+  const srcEntries = new Set(readdirSync(srcDir))
+  for (const existing of readdirSync(dstDir)) {
+    if (!srcEntries.has(existing)) {
+      rmSync(join(dstDir, existing), { recursive: true, force: true })
+    }
+  }
+  for (const name of srcEntries) {
+    const srcPath = join(srcDir, name)
+    const dstPath = join(dstDir, name)
+    const st = statSync(srcPath)
+    if (st.isDirectory()) {
+      syncDirIncrementally(srcPath, dstPath)
+    } else {
+      const nextBuf = readFileSync(srcPath)
+      if (existsSync(dstPath) && !statSync(dstPath).isDirectory()) {
+        const curBuf = readFileSync(dstPath)
+        if (curBuf.equals(nextBuf)) continue
+      }
+      writeFileSync(dstPath, nextBuf)
+    }
   }
 }
 
@@ -589,20 +676,66 @@ export function syncRuntimeFiles(sourceDir: string, runtimeDir: string, version?
       if (!existsSync(src)) {
         throw new Error(`Missing required Agent Bridge directory: ${src}`)
       }
-      rmSync(dst, { recursive: true, force: true })
-      cpSync(src, dst, { recursive: true })
+      syncDirIncrementally(src, dst)
     }
     for (const optionalDir of ['claude', 'codex', '.claude-plugin', 'hooks']) {
       const src = join(resolvedSource, optionalDir)
       const dst = join(resolvedDest, optionalDir)
       if (!existsSync(src)) continue
-      rmSync(dst, { recursive: true, force: true })
-      cpSync(src, dst, { recursive: true })
+      syncDirIncrementally(src, dst)
     }
   }
   if (version) {
     writeVersionStamp(resolvedDest, version)
   }
+}
+
+/**
+ * Installs Agent Bridge as an auto-discovered Claude Code skills-dir plugin at
+ * `~/.claude/skills/agent-bridge/` (auto-loads as `agent-bridge@skills-dir` on next Claude Code session).
+ * NEVER modifies `~/.claude/settings.json`, keeping local proxy APIs and custom env settings 100% untouched.
+ */
+export function installClaudeSkillsDirPlugin(
+  skillsPluginDir: string,
+  runtimeDir: string,
+): { pluginDir: string } {
+  const resolvedDest = resolve(skillsPluginDir)
+  const resolvedRuntime = resolve(runtimeDir)
+  const manifestSrc = join(resolvedRuntime, '.claude-plugin', 'plugin.json')
+  const hooksSrc = join(resolvedRuntime, 'hooks')
+  const mcpMainUrl = pathToFileURL(join(resolvedRuntime, 'claude', 'main.ts')).href
+
+  mkdirSync(join(resolvedDest, '.claude-plugin'), { recursive: true })
+  mkdirSync(join(resolvedDest, 'claude'), { recursive: true })
+  mkdirSync(join(resolvedDest, 'hooks'), { recursive: true })
+
+  if (existsSync(manifestSrc)) {
+    copyFileSync(manifestSrc, join(resolvedDest, '.claude-plugin', 'plugin.json'))
+  }
+  if (existsSync(hooksSrc)) {
+    for (const file of ['hooks.json', 'register.ts']) {
+      const srcFile = join(hooksSrc, file)
+      if (existsSync(srcFile)) copyFileSync(srcFile, join(resolvedDest, 'hooks', file))
+    }
+  }
+  writeFileSync(
+    join(resolvedDest, 'claude', 'main.ts'),
+    [
+      '// Managed by Agent Bridge installer — auto-discovered by Claude Code (~/.claude/skills/agent-bridge).',
+      '// Never touches ~/.claude/settings.json.',
+      `await import(${JSON.stringify(mcpMainUrl)})`,
+      '',
+    ].join('\n'),
+    'utf8',
+  )
+  return { pluginDir: resolvedDest }
+}
+
+export function uninstallClaudeSkillsDirPlugin(skillsPluginDir: string): { pluginDir: string; removed: boolean } {
+  const resolvedDest = resolve(skillsPluginDir)
+  if (!existsSync(resolvedDest)) return { pluginDir: resolvedDest, removed: false }
+  rmSync(resolvedDest, { recursive: true, force: true })
+  return { pluginDir: resolvedDest, removed: true }
 }
 
 /**
@@ -619,7 +752,7 @@ export function installOpenCodeAutoPlugin(
   pluginDir: string,
   runtimeOpenCodeDir: string,
   opencodeConfigPath: string,
-  version = '0.1.8',
+  version = '0.1.9',
 ): { configPath: string; pluginPath: string; backupPath?: string } {
   const resolvedPluginDir = resolve(pluginDir)
   const resolvedRuntimeDir = resolve(runtimeOpenCodeDir)
@@ -775,6 +908,8 @@ export function unpatchPiSettings(settingsPath: string): { configPath: string; r
 export interface InstallAgentBridgeOptions {
   reloadOpenCode?: boolean
   version?: string
+  /** Test/override hook for Claude Code CLI detection (`claude --version`). */
+  claudeInstalledOverride?: boolean
   /** Test/override hook for Codex CLI detection (`codex --version`). */
   codexInstalledOverride?: boolean
   /** Skips spawning external `codex-shim`, model probes, and background daemons (used in unit tests). */
@@ -799,6 +934,7 @@ export async function installAgentBridge(
   const warnings: string[] = []
   let opencode: InstallResult['opencode']
   let pi: InstallResult['pi']
+  let claude: InstallResult['claude']
   let codex: InstallResult['codex']
 
   if (target === 'all' || target === 'opencode') {
@@ -821,6 +957,32 @@ export async function installAgentBridge(
 
   if (target === 'all' || target === 'pi') {
     pi = patchPiSettings(paths.piSettingsPath, join(paths.runtimeDir, 'pi'))
+  }
+
+  if (target === 'all' || target === 'claude') {
+    const claudeDetected = options.claudeInstalledOverride ?? (await probeBinary('claude')).installed
+    if (!claudeDetected) {
+      claude = {
+        skipped: true,
+        reason: 'Claude Code CLI (`claude`) was not detected on PATH — skipped Claude Code plugin setup.',
+      }
+    } else {
+      const existingClaude = inspectHostConfigs(paths).claudeConfig
+      if (existingClaude.installMode === 'marketplace') {
+        claude = {
+          skipped: false,
+          mode: 'marketplace',
+          pluginDir: existingClaude.registeredPath ?? paths.claudeInstalledPluginsPath,
+        }
+      } else {
+        const installed = installClaudeSkillsDirPlugin(paths.claudeSkillsPluginDir, paths.runtimeDir)
+        claude = {
+          skipped: false,
+          mode: 'skills-dir',
+          pluginDir: installed.pluginDir,
+        }
+      }
+    }
   }
 
   if (target === 'all' || target === 'codex') {
@@ -921,6 +1083,7 @@ export async function installAgentBridge(
     runtimeDir: paths.runtimeDir,
     ...(opencode ? { opencode } : {}),
     ...(pi ? { pi } : {}),
+    ...(claude ? { claude } : {}),
     ...(codex ? { codex } : {}),
     warnings,
   }
@@ -933,6 +1096,7 @@ export async function uninstallAgentBridge(
 ): Promise<UninstallResult> {
   let opencode: UninstallResult['opencode']
   let pi: UninstallResult['pi']
+  let claude: UninstallResult['claude']
   let codex: UninstallResult['codex']
 
   if (target === 'all' || target === 'opencode') {
@@ -947,6 +1111,15 @@ export async function uninstallAgentBridge(
 
   if (target === 'all' || target === 'pi') {
     pi = unpatchPiSettings(paths.piSettingsPath)
+  }
+
+  if (target === 'all' || target === 'claude') {
+    const state = inspectHostConfigs(paths).claudeConfig
+    const removed = uninstallClaudeSkillsDirPlugin(paths.claudeSkillsPluginDir)
+    claude = {
+      ...removed,
+      ...(state.installMode === 'marketplace' ? { marketplaceManaged: true } : {}),
+    }
   }
 
   if (target === 'all' || target === 'codex') {
@@ -971,13 +1144,14 @@ export async function uninstallAgentBridge(
   return {
     ...(opencode ? { opencode } : {}),
     ...(pi ? { pi } : {}),
+    ...(claude ? { claude } : {}),
     ...(codex ? { codex } : {}),
     runtimeRemoved,
   }
 }
 
 /**
- * Detects whether OpenCode, Pi, and/or Codex already have Agent Bridge configured and updates ONLY the
+ * Detects whether OpenCode, Pi, Claude Code, and/or Codex already have Agent Bridge configured and updates ONLY the
  * installed host(s) when `currentVersion` is newer than the installed runtime (or `force` is true).
  * Returns `up-to-date` without modifying configs when already on the latest version.
  */
@@ -986,10 +1160,11 @@ export async function updateInstalledAgentBridge(
   paths: InstallerPaths = resolveInstallerPaths(),
   options: { force?: boolean; reloadOpenCode?: boolean; skipExternalTools?: boolean } = {},
 ): Promise<UpdateCheckOutcome> {
-  const { opencodeConfig, piConfig, codexConfig } = inspectHostConfigs(paths)
-  const targets: ('opencode' | 'pi' | 'codex')[] = []
+  const { opencodeConfig, piConfig, claudeConfig, codexConfig } = inspectHostConfigs(paths)
+  const targets: ('opencode' | 'pi' | 'claude' | 'codex')[] = []
   if (opencodeConfig.installed) targets.push('opencode')
   if (piConfig.installed) targets.push('pi')
+  if (claudeConfig.installed) targets.push('claude')
   if (codexConfig.installed) targets.push('codex')
 
   if (targets.length === 0) {
@@ -1023,11 +1198,12 @@ export async function updateInstalledAgentBridge(
   }
 
   let result: InstallResult | undefined
-  if (targets.length === 3) {
+  if (targets.length === 4) {
     result = await installAgentBridge('all', paths, {
       reloadOpenCode: options.reloadOpenCode,
       version: currentVersion,
       skipExternalTools: options.skipExternalTools,
+      claudeInstalledOverride: true,
       codexInstalledOverride: true,
     })
   } else {
@@ -1038,10 +1214,12 @@ export async function updateInstalledAgentBridge(
         reloadOpenCode: options.reloadOpenCode,
         version: currentVersion,
         skipExternalTools: options.skipExternalTools,
+        ...(target === 'claude' ? { claudeInstalledOverride: true } : {}),
         ...(target === 'codex' ? { codexInstalledOverride: true } : {}),
       })
       if (partial.opencode) combined.opencode = partial.opencode
       if (partial.pi) combined.pi = partial.pi
+      if (partial.claude) combined.claude = partial.claude
       if (partial.codex) combined.codex = partial.codex
       warnings.push(...partial.warnings)
     }

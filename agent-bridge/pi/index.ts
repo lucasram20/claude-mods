@@ -257,15 +257,15 @@ export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {
         }
       }
 
-      void target
-        .runTurn({
+      const executePiTurn = (sessionId: string | undefined) =>
+        target.runTurn({
           prompt: promptText,
           ...(images.length > 0 ? { images } : {}),
           cwd: turnCwd,
           model: model.id,
           ...(effort ? { effort } : {}),
           ...(provider === 'kiro' && state.kiroAgent ? { agent: state.kiroAgent } : {}),
-          ...(existingSessionId ? { sessionId: existingSessionId } : {}),
+          ...(sessionId ? { sessionId } : {}),
           permissionMode: state.permissionMode,
           signal: options?.signal,
           onEvent: (event) => {
@@ -292,7 +292,18 @@ export function createPiExtension(extensionOptions: PiBridgeExtensionOptions = {
           },
           onPermission: createPiPermissionHandler(currentCtx, options?.signal),
         })
-        .then(
+
+      void (async () => {
+        try {
+          return await executePiTurn(existingSessionId)
+        } catch (error) {
+          if (existingSessionId && /is not active/i.test((error as Error).message) && !options?.signal?.aborted) {
+            if (boundSessions.get(sessionKey) === existingSessionId) boundSessions.delete(sessionKey)
+            return await executePiTurn(undefined)
+          }
+          throw error
+        }
+      })().then(
           (result) => {
             clearLiveWidget()
             boundSessions.set(sessionKey, result.sessionId)

@@ -180,6 +180,25 @@ const handlePrompt = async (request) => {
     return
   }
 
+  if (text.includes('__ACTIVE_STREAM__')) {
+    // Emits periodic activity chunks over 600ms (exceeding a short 300ms stall window) plus an optional extension call.
+    const extReply = await askClient('_kiro/compaction/select', { sessionId })
+    const extCode = extReply?.error?.code ?? 0
+    for (let step = 1; step <= 4; step += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 140))
+      sendNotification('session/update', {
+        sessionId,
+        update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: `step-${step} ` } },
+      })
+    }
+    sendNotification('session/update', {
+      sessionId,
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `stream-ok[ext=${extCode}]` } },
+    })
+    send({ jsonrpc: '2.0', id: request.id, result: { stopReason: 'end_turn' } })
+    return
+  }
+
   let decisionLabel = 'no-perm'
   if (text.includes('__ALLOW_ALWAYS_ONLY__')) {
     const res = await askClient('session/request_permission', {

@@ -339,19 +339,33 @@ export function startCodexAcpBridgeServer(
     })
 
     const target = providerTarget(route.provider)
-
-    if (!stream) {
-      try {
-        const result = await target.runTurn({
+    const runWithRecovery = async (onEvent?: (event: TurnEvent) => void): Promise<TurnResult> => {
+      const invoke = (sessionId: string | undefined) =>
+        target.runTurn({
           prompt,
           ...(images.length > 0 ? { images } : {}),
           cwd,
           model: route.modelId,
           ...(effort ? { effort } : {}),
-          ...(existingSessionId ? { sessionId: existingSessionId } : {}),
+          ...(sessionId ? { sessionId } : {}),
           permissionMode,
           signal: abort.signal,
+          ...(onEvent ? { onEvent } : {}),
         })
+      try {
+        return await invoke(existingSessionId)
+      } catch (error) {
+        if (existingSessionId && /is not active/i.test((error as Error).message) && !abort.signal.aborted) {
+          if (cacheKey && boundSessions.get(cacheKey) === existingSessionId) boundSessions.delete(cacheKey)
+          return await invoke(undefined)
+        }
+        throw error
+      }
+    }
+
+    if (!stream) {
+      try {
+        const result = await runWithRecovery()
         boundSessions.set(`resp:${responseId}:${route.provider}`, result.sessionId)
         if (cacheKey) boundSessions.set(cacheKey, result.sessionId)
         const output: Record<string, unknown>[] = []
@@ -509,17 +523,7 @@ export function startCodexAcpBridgeServer(
     }
 
     try {
-      const result = await target.runTurn({
-        prompt,
-        ...(images.length > 0 ? { images } : {}),
-        cwd,
-        model: route.modelId,
-        ...(effort ? { effort } : {}),
-        ...(existingSessionId ? { sessionId: existingSessionId } : {}),
-        permissionMode,
-        signal: abort.signal,
-        onEvent,
-      })
+      const result = await runWithRecovery(onEvent)
       boundSessions.set(`resp:${responseId}:${route.provider}`, result.sessionId)
       if (cacheKey) boundSessions.set(cacheKey, result.sessionId)
 
