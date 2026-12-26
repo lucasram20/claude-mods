@@ -1,4 +1,5 @@
 import { render } from 'ink'
+import { ensureCodexDaemons } from '../../codex/ensure.ts'
 import { startCodexAcpBridgeServer, DEFAULT_CODEX_BRIDGE_HOST, DEFAULT_CODEX_BRIDGE_PORT } from '../../codex/server.ts'
 import { createCliBridge, fetchAuthStatus } from './auth.ts'
 import { App } from './App.tsx'
@@ -17,7 +18,7 @@ import {
 
 declare const __AGENT_BRIDGE_CLI_VERSION__: string | undefined
 
-const VERSION = typeof __AGENT_BRIDGE_CLI_VERSION__ === 'string' ? __AGENT_BRIDGE_CLI_VERSION__ : '0.1.9'
+const VERSION = typeof __AGENT_BRIDGE_CLI_VERSION__ === 'string' ? __AGENT_BRIDGE_CLI_VERSION__ : '0.1.10'
 
 function printHelp(): void {
   process.stdout.write(
@@ -29,8 +30,8 @@ function printHelp(): void {
       '  agent-bridge --install [target]             Install for all | opencode | pi | claude | codex (default: all)',
       '  agent-bridge --update [--force]             Detect installed host(s) & update only if newer',
       '  agent-bridge --uninstall [target]           Remove from all | opencode | pi | claude | codex (default: all)',
-      '  agent-bridge --codex-bridge [start|stop|status|serve]',
-      '                                              Manage local ACP bridge for codex-shim (127.0.0.1:18765)',
+      '  agent-bridge --codex-bridge [start|stop|status|ensure|serve]',
+      '                                              Manage local ACP bridge (127.0.0.1:18765) & codex-shim (8765)',
       '  agent-bridge --status [--json]              Print detected OpenCode, Pi, Claude Code, Codex, agy & kiro status',
       '  agent-bridge --version                      Show CLI version',
       '  agent-bridge --help                         Show this help',
@@ -84,6 +85,14 @@ async function main(): Promise<void> {
       })
       return
     }
+    if (sub === 'ensure') {
+      const { bridgeOk, shimOk } = await ensureCodexDaemons(paths.runtimeDir)
+      process.stdout.write(
+        `codex-shim (127.0.0.1:8765): ${shimOk ? 'running' : 'stopped'}\n` +
+          `agent-bridge (http://${DEFAULT_CODEX_BRIDGE_HOST}:${DEFAULT_CODEX_BRIDGE_PORT}/v1): ${bridgeOk ? 'running' : 'stopped'}\n`,
+      )
+      return
+    }
     if (sub === 'start') {
       const ok = await startCodexBridgeDaemon(paths.runtimeDir, paths.codexBridgePidPath)
       process.stdout.write(
@@ -123,7 +132,7 @@ async function main(): Promise<void> {
             `  Pi:            ${env.piConfig.installed ? 'configured' : 'not configured'} (${env.piConfig.configPath})`,
             `  Claude host:   ${!env.claudeBin.installed ? 'claude CLI not installed (skipped)' : env.claudeConfig.installed ? `configured (${env.claudeConfig.installMode ?? 'plugin'} · ${env.claudeConfig.registeredPath ?? env.claudeConfig.configPath})` : `claude CLI v${env.claudeBin.version ?? '?'} detected · not configured`}`,
             `  Codex host:    ${!env.codexBin.installed ? 'codex CLI not installed (skipped)' : env.codexConfig.installed ? `configured via codex-shim (${env.codexBridgeRunning ? 'ACP bridge running' : 'ACP bridge stopped'})` : `codex CLI v${env.codexBin.version ?? '?'} detected · not configured`}`,
-            `  Antigravity:   ${!auth.antigravity.installed ? 'not installed' : auth.antigravity.signedIn ? `signed in (isolated · ${auth.antigravity.models?.length ?? 0} models)` : 'signed out (isolated)'}`,
+            `  Antigravity:   ${!auth.antigravity.installed ? 'not installed' : auth.antigravity.signedIn ? `signed in (${auth.antigravity.account ? `${auth.antigravity.account} · ` : ''}isolated · ${auth.antigravity.models?.length ?? 0} models)` : 'signed out (isolated)'}`,
             `  Kiro:          ${!auth.kiro.installed ? 'not installed' : auth.kiro.signedIn ? `signed in (${auth.kiro.account ?? 'kiro-cli'} · ${auth.kiro.models?.length ?? 0} models)` : 'signed out'}`,
             `  Claude Code:   ${!auth.claude.installed ? 'not installed' : auth.claude.signedIn ? `signed in (${auth.claude.account ?? 'claude'} · ${auth.claude.models?.length ?? 0} models)` : 'signed out'}`,
             `  Codex (CLI):   ${!auth.codex.installed ? 'not installed' : auth.codex.signedIn ? `ready (${auth.codex.account ?? 'codex'} · ${auth.codex.models?.length ?? 0} models)` : 'signed out'}`,

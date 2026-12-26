@@ -27,9 +27,34 @@ export interface CodexShimModelEntry {
 
 /** Curated fallback models when a user installs before signing in to `agy` or `kiro-cli`. */
 const FALLBACK_AGY_MODELS: readonly ModelOption[] = [
-  { id: 'gemini-4-helium', name: 'Gemini Helium', contextWindow: 1_048_576, maxOutputTokens: 65_536, input: ['text', 'image'] },
   { id: 'gemini-4-neon', name: 'Gemini Neon', contextWindow: 1_048_576, maxOutputTokens: 65_536, input: ['text', 'image'] },
+  { id: 'gemini-4-carbon', name: 'Gemini Carbon', contextWindow: 1_048_576, maxOutputTokens: 65_536, input: ['text', 'image'] },
+  { id: 'gemini-helium', name: 'Gemini Helium', contextWindow: 1_048_576, maxOutputTokens: 65_536, input: ['text', 'image'] },
+  { id: 'gemini-4-hydrogen', name: 'Gemini Hydrogen', contextWindow: 1_048_576, maxOutputTokens: 65_536, input: ['text', 'image'] },
+  { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', contextWindow: 1_000_000, maxOutputTokens: 64_000, input: ['text', 'image'] },
+  { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', contextWindow: 1_000_000, maxOutputTokens: 64_000, input: ['text', 'image'] },
+  { id: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)', contextWindow: 1_048_576, maxOutputTokens: 65_536, input: ['text', 'image'] },
+  { id: 'gemini-pro-orchestrator', name: 'Orchestrator (Carbon)', contextWindow: 1_048_576, maxOutputTokens: 65_536, input: ['text', 'image'] },
 ]
+
+const AGY_DISPLAY_RANK: readonly string[] = [
+  'gemini-4-neon',
+  'gemini-4-carbon',
+  'gemini-helium',
+  'gemini-4-hydrogen',
+  'claude-opus-5-5',
+  'claude-sonnet-5-5',
+  'gemini-pro-orchestrator-neon',
+  'gemini-pro-orchestrator',
+]
+
+function sortAgyModelsForCodex(models: readonly ModelOption[]): ModelOption[] {
+  const rankOf = (id: string): number => {
+    const idx = AGY_DISPLAY_RANK.indexOf(id.toLowerCase())
+    return idx >= 0 ? idx : 500
+  }
+  return [...models].sort((a, b) => rankOf(a.id) - rankOf(b.id))
+}
 
 const FALLBACK_KIRO_MODELS: readonly ModelOption[] = [
   { id: 'claude-sonnet-5.6', name: 'Claude Sonnet 5.6', contextWindow: 1_000_000, maxOutputTokens: 32_000, input: ['text', 'image'] },
@@ -116,7 +141,9 @@ export function buildCodexShimModelEntries(input: {
 }): CodexShimModelEntry[] {
   const baseUrl = (input.baseUrl ?? `http://${DEFAULT_CODEX_BRIDGE_HOST}:${DEFAULT_CODEX_BRIDGE_PORT}/v1`).replace(/\/+$/, '')
   const apiKey = input.apiKey ?? CODEX_SHIM_LOCAL_API_KEY
-  const agy = input.antigravityModels && input.antigravityModels.length > 0 ? input.antigravityModels : FALLBACK_AGY_MODELS
+  const agy = sortAgyModelsForCodex(
+    input.antigravityModels && input.antigravityModels.length > 0 ? input.antigravityModels : FALLBACK_AGY_MODELS,
+  )
   const kiro = sortKiroModelsForCodex(
     input.kiroModels && input.kiroModels.length > 0 ? input.kiroModels : FALLBACK_KIRO_MODELS,
   )
@@ -311,7 +338,7 @@ export function patchCodexMcpConfig(
     CODEX_TOML_MANAGED_BEGIN,
     '[mcp_servers.agent-bridge]',
     `command = ${tomlString(nodeBinary)}`,
-    `args = [${tomlString(normalizedScript)}]`,
+    `args = [${tomlString(normalizedScript)}, "--ensure-codex-bridge"]`,
     'startup_timeout_sec = 30',
     'tool_timeout_sec = 1800',
     CODEX_TOML_MANAGED_END,

@@ -16,7 +16,7 @@ import {
   type TurnResult,
 } from './types.ts'
 
-export const BRIDGE_VERSION = '0.3.6'
+export const BRIDGE_VERSION = '0.3.7'
 
 export interface AgentBridgeOptions {
   antigravity?: AntigravityProviderOptions

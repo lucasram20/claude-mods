@@ -53,7 +53,7 @@ test('installs unified agent-bridge runtime (core/opencode/pi/claude) and safely
 
   const res = await installAgentBridge('all', paths, {
     reloadOpenCode: false,
-    version: '0.1.9',
+    version: '0.1.10',
     claudeInstalledOverride: false,
     codexInstalledOverride: false,
   })
@@ -147,7 +147,7 @@ test('migrates legacy opencode.json plugin entry to auto-discovered plugins/agen
   assert.equal(before.opencodeConfig.installMode, 'legacy-config')
 
   // Installing/updating migrates to auto-discovered directory plugin and strips legacy opencode.json entry.
-  const migrated = await updateInstalledAgentBridge('0.1.9', paths, { reloadOpenCode: false })
+  const migrated = await updateInstalledAgentBridge('0.1.10', paths, { reloadOpenCode: false })
   assert.equal(migrated.status, 'updated')
   assert.deepEqual(migrated.targets, ['opencode'])
   assert.equal(existsSync(join(paths.opencodePluginDir, 'package.json')), true)
@@ -165,12 +165,12 @@ test('migrates legacy opencode.json plugin entry to auto-discovered plugins/agen
   assert.equal(after.opencodeConfig.installMode, 'directory')
 
   // Explicit helper call also keeps package.json valid.
-  installOpenCodeAutoPlugin(paths.opencodePluginDir, join(paths.runtimeDir, 'opencode'), paths.opencodeConfigPath, '0.1.9')
+  installOpenCodeAutoPlugin(paths.opencodePluginDir, join(paths.runtimeDir, 'opencode'), paths.opencodeConfigPath, '0.1.10')
   const manifest = JSON.parse(readFileSync(join(paths.opencodePluginDir, 'package.json'), 'utf8')) as {
     version: string
     exports: Record<string, string>
   }
-  assert.equal(manifest.version, '0.1.9')
+  assert.equal(manifest.version, '0.1.10')
   assert.equal(manifest.exports['.'], './index.ts')
   assert.equal(manifest.exports['./tui'], './tui.ts')
 })
@@ -262,7 +262,7 @@ test('installs Codex via codex-shim when codex CLI is detected, preserves larp/c
   )
 
   const res = await installAgentBridge('codex', paths, {
-    version: '0.1.9',
+    version: '0.1.10',
     codexInstalledOverride: true,
     skipExternalTools: true,
     antigravityModels: [
@@ -315,7 +315,7 @@ test('installs Claude Code auto-discovered skills-dir plugin without touching ~/
 
   // 1. Fresh Claude Code user -> installs into ~/.claude/skills/agent-bridge/ without editing settings.json.
   const installed = await installAgentBridge('claude', paths, {
-    version: '0.1.9',
+    version: '0.1.10',
     claudeInstalledOverride: true,
   })
   assert.equal(installed.claude?.skipped, false)
@@ -343,7 +343,7 @@ test('installs Claude Code auto-discovered skills-dir plugin without touching ~/
     'utf8',
   )
   const existing = await installAgentBridge('claude', paths, {
-    version: '0.1.9',
+    version: '0.1.10',
     claudeInstalledOverride: true,
   })
   assert.equal(existing.claude?.skipped, false)

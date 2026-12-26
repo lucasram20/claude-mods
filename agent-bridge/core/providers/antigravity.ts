@@ -161,7 +161,7 @@ function readThinkingInfo(configOptions: readonly AcpConfigOption[]): ModelThink
 
 /**
  * Known model specs that `agy acp` does not advertise in `configOptions`
- * (verified against Google Gemini Helium specs and live `agy acp` `thought_level` responses).
+ * (verified against live `agy 1.6.4` `agy models` and `session/new` responses).
  */
 const KNOWN_AGY_MODELS: Readonly<
   Record<
@@ -175,10 +175,55 @@ const KNOWN_AGY_MODELS: Readonly<
     }
   >
 > = {
+  'gemini-4-neon': {
+    contextWindow: 1_048_576,
+    maxOutputTokens: 65_536,
+    effortLevels: ['low', 'medium', 'high', 'xhigh'],
+    defaultEffort: 'high',
+    supportsVision: true,
+  },
+  'gemini-4-carbon': {
+    contextWindow: 1_048_576,
+    maxOutputTokens: 65_536,
+    effortLevels: ['low', 'medium', 'high'],
+    defaultEffort: 'medium',
+    supportsVision: true,
+  },
   'gemini-helium': {
     contextWindow: 1_048_576,
     maxOutputTokens: 65_536,
     effortLevels: ['low', 'medium', 'high', 'xhigh'],
+    defaultEffort: 'high',
+    supportsVision: true,
+  },
+  'gemini-4-hydrogen': {
+    contextWindow: 1_048_576,
+    maxOutputTokens: 65_536,
+    effortLevels: ['low', 'medium', 'high', 'xhigh'],
+    defaultEffort: 'high',
+    supportsVision: true,
+  },
+  'gemini-pro-orchestrator-neon': {
+    contextWindow: 1_048_576,
+    maxOutputTokens: 65_536,
+    supportsVision: true,
+  },
+  'gemini-pro-orchestrator': {
+    contextWindow: 1_048_576,
+    maxOutputTokens: 65_536,
+    supportsVision: true,
+  },
+  'claude-opus-5-5': {
+    contextWindow: 1_000_000,
+    maxOutputTokens: 64_000,
+    effortLevels: ['low', 'medium', 'high'],
+    defaultEffort: 'high',
+    supportsVision: true,
+  },
+  'claude-sonnet-5-5': {
+    contextWindow: 1_000_000,
+    maxOutputTokens: 64_000,
+    effortLevels: ['low', 'medium', 'high'],
     defaultEffort: 'high',
     supportsVision: true,
   },
@@ -328,14 +373,13 @@ export function createAntigravityProvider(options: AntigravityProviderOptions = 
       session.effort = thinkingOption.currentValue
     }
 
-    // Match T3 Code's `antigravityPermissionMode`: try setting native ACP session mode, ignoring rejection
-    // (older `agy` builds reject `yolo`/`auto_edit` and stay in `default` where our live policy answers).
+    // Match `agy acp` native session modes (`default`, `accept-edits`, `plan`), ignoring rejection on older builds.
     const desiredMode = request.permissionMode ?? session.permissionMode
     const agyModeId =
-      desiredMode === 'full-access' || desiredMode === 'host'
-        ? 'yolo'
-        : desiredMode === 'auto-edits'
-          ? 'auto_edit'
+      desiredMode === 'read-only'
+        ? 'plan'
+        : desiredMode === 'full-access' || desiredMode === 'host' || desiredMode === 'auto-edits'
+          ? 'accept-edits'
           : 'default'
     await session.client
       .request('session/set_mode', { sessionId: session.nativeSessionId, modeId: agyModeId }, Math.min(5_000, waits.reply))
@@ -445,11 +489,22 @@ export function createAntigravityProvider(options: AntigravityProviderOptions = 
           await client.request('session/close', { sessionId }, waits.reply).catch(() => undefined)
         }
         const { models, defaultModel } = extractModels(configOptions, perModelThinking, supportsImagePrompts)
+        const tierObj = (
+          created.result as { _meta?: { antigravity?: { tier?: { name?: unknown; id?: unknown } } } } | undefined
+        )?._meta?.antigravity?.tier
+        const tierName = typeof tierObj?.name === 'string' && tierObj.name.trim() ? tierObj.name.trim() : undefined
+        const tierId = typeof tierObj?.id === 'string' && tierObj.id.trim() ? tierObj.id.trim() : undefined
+        const account = tierName
+          ? tierId && !tierName.toLowerCase().includes(tierId.toLowerCase())
+            ? `${tierName} (${tierId})`
+            : tierName
+          : undefined
         return {
           provider: 'antigravity',
           installed: true,
           ...(version ? { version } : {}),
           signedIn: true,
+          ...(account ? { account } : {}),
           profileDir,
           ...(models.length > 0 ? { models } : {}),
           ...(defaultModel ? { defaultModel } : {}),

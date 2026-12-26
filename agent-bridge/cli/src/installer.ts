@@ -421,8 +421,13 @@ export async function checkCodexBridgeHealth(
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   timer.unref()
   try {
-    const res = await fetch(`http://${host}:${port}/health`, { signal: controller.signal })
-    return res.ok
+    const res = await fetch(`http://${host}:${port}/health`, {
+      headers: { Connection: 'close' },
+      signal: controller.signal,
+    })
+    const ok = res.ok
+    await res.body?.cancel().catch(() => undefined)
+    return ok
   } catch {
     return false
   } finally {
@@ -752,7 +757,7 @@ export function installOpenCodeAutoPlugin(
   pluginDir: string,
   runtimeOpenCodeDir: string,
   opencodeConfigPath: string,
-  version = '0.1.9',
+  version = '0.1.10',
 ): { configPath: string; pluginPath: string; backupPath?: string } {
   const resolvedPluginDir = resolve(pluginDir)
   const resolvedRuntimeDir = resolve(runtimeOpenCodeDir)
@@ -1049,7 +1054,7 @@ export async function installAgentBridge(
           } else if (alreadyConfiguredShim) {
             const shimStatus = await runCommandQuick('codex-shim', ['status'], 4_000)
             if (!shimStatus.ok || /stopped/i.test(shimStatus.output)) {
-              await runCommandQuick('codex-shim', ['start'], 10_000)
+              await runCommandQuick('codex-shim', ['--port', '8765', 'start'], 10_000)
             }
           }
           if (shimGenerated) {

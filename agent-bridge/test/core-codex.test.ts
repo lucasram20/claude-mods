@@ -420,6 +420,7 @@ test('codex-shim models.json merge and ~/.codex/config.toml MCP patch preserve e
   assert.match(patchedToml, /\[model_providers\.larp\]/)
   assert.match(patchedToml, new RegExp(CODEX_TOML_MANAGED_BEGIN))
   assert.match(patchedToml, /\[mcp_servers\.agent-bridge\]/)
+  assert.match(patchedToml, /--ensure-codex-bridge/)
 
   // Unpatching removes ONLY agent-bridge entries and keeps larp/codex-shim intact.
   const removedModels = removeCodexShimModels(modelsJsonPath)
